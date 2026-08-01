@@ -453,6 +453,83 @@ def run_smoke_test() -> int:
     win._set_font_family("Cascadia Mono")
     assert win.font_family == "Cascadia Mono", "恢复默认字体失败"
 
+    # 15.10 跨章节全文搜索
+    from dialogs import SearchDialog
+    sdlg = SearchDialog(win.project, win)
+    sdlg.query_edit.setText("雨夜")
+    sdlg.run_search()
+    assert sdlg.result_list.count() >= 1, "搜索无结果"
+    assert "序章 · 雨夜" in sdlg.result_list.item(0).text(), "结果章节错误"
+    # 跳转定位(模拟选中结果)
+    win.editor.setPlainText("第一行\n第二行含关键词\n第三行")
+    item = sdlg.result_list.item(0)
+    sdlg._jump(item)
+    assert sdlg.selected()[0] == win.project.chapters[0].id, "跳转章节错误"
+    sdlg.close()
+
+    # 15.11 Ren'Py 导出(用独立 demo 数据,避免被前序测试修改)
+    from storage import demo_project as _demo
+    rpy_path = os.path.join(tmpdir, "vnstudio_smoke.rpy")
+    rpy_chapters = _demo().chapters
+    msg = write_export(rpy_path, "rpy", rpy_chapters, rpy_chapters)
+    with open(rpy_path, "r", encoding="utf-8") as f:
+        rpy = f.read()
+    assert "label ch1:" in rpy, "缺少 label"
+    assert "scene 雨夜天台" in rpy, "背景未转换"
+    assert 'play music "rainy_day"' in rpy, "音乐未转换"
+    assert 'define c1 = Character("林晚")' in rpy, "角色 define 未生成"
+    assert 'c1 "徽章' in rpy, "对话未转换为角色变量"
+    assert 'narrator "' in rpy, "旁白未转换"
+    os.remove(rpy_path)
+    print(f"    Ren'Py 导出 OK ({msg})")
+
+    # 15.12 Ren'Py 报错规避:特殊字符角色名/素材名清洗
+    tricky = _demo()
+    tricky.chapters[0].content = (
+        "林晚(内心):「这不对……」\n"
+        "[bg:雨夜 天台!]\n"
+        "她说:\"你好\"。\n")
+    rpy2 = os.path.join(tmpdir, "vnstudio_tricky.rpy")
+    write_export(rpy2, "rpy", tricky.chapters, tricky.chapters)
+    with open(rpy2, "r", encoding="utf-8") as f:
+        rpy2_text = f.read()
+    assert 'define c1 = Character("林晚(内心)")' in rpy2_text, "特殊角色名未定义"
+    assert 'c1 "这不对……"' in rpy2_text, "特殊角色台词未转换"
+    assert "scene 雨夜_天台_" in rpy2_text, "特殊素材名未清洗"
+    os.remove(rpy2)
+
+    # 15.13 素材文件关联
+    p = win.project
+    p.set_material_file("bg", "雨夜天台", r"C:\fake\天台.png")
+    assert p.material_file("bg", "雨夜天台") == r"C:\fake\天台.png", "关联未保存"
+    win._refresh_material_lists()
+    bg_lst = win.mat_lists["bg"]
+    item0 = bg_lst.item(0)
+    assert item0.data(Qt.ItemDataRole.UserRole) == "雨夜天台", "列表原名丢失"
+    assert "📎" in item0.text(), "关联标记未显示"
+    assert "fake" in item0.toolTip(), "路径提示未显示"
+    # 移除关联
+    win._unlink_material_file("bg", "雨夜天台")
+    assert p.material_file("bg", "雨夜天台") == "", "移除关联失败"
+    # 序列化往返保留关联
+    p.set_material_file("bg", "教室", r"C:\fake\教室.png")
+    round_json = os.path.join(tmpdir, "mf_round.json")
+    save(p, round_json)
+    p2 = load(round_json)
+    assert p2.material_file("bg", "教室") == r"C:\fake\教室.png", "关联往返丢失"
+    os.remove(round_json)
+    p2.set_material_file("bg", "教室", "")
+    # 删除素材连带移除关联
+    p.set_material_file("bg", "社团活动室", r"C:\fake\club.png")
+    p.remove_material("bg", "社团活动室")
+    assert p.material_file("bg", "社团活动室") == "", "删除素材未移除关联"
+    p.add_material("bg", "社团活动室")
+
+    # 15.14 默认项目目录
+    from app import DEFAULT_PROJECTS_DIR, ensure_projects_dir
+    ensure_projects_dir()
+    assert os.path.isdir(DEFAULT_PROJECTS_DIR), "默认项目目录未创建"
+
     # 16. 多项目标签页
     mw = MultiProjectWindow()
     mw.show()

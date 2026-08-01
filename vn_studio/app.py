@@ -20,7 +20,9 @@ from PySide6.QtWidgets import (
 )
 
 import theme
-from dialogs import ExportDialog, FindBar, MaterialManager, QuickPickDialog
+from dialogs import (
+    ExportDialog, FindBar, MaterialManager, QuickPickDialog, SearchDialog,
+)
 from storage import (
     DIALOGUE_DEFAULT_STYLE, DIALOGUE_STYLES, MATERIAL_LABELS,
     MATERIAL_TEMPLATE, MATERIAL_KINDS, Project, dialogue_template, load, save,
@@ -189,6 +191,15 @@ BG_PRESETS = {
     "green": ("雾绿", "#d5dccd", "#41483a"),
     "blue": ("暮蓝", "#ccd4dd", "#3d4650"),
 }
+
+# 默认项目保存目录(首次另存为/打开项目默认定位)
+DEFAULT_PROJECTS_DIR = os.path.join(
+    os.path.expanduser("~"), "Documents", "VNStudioProjects")
+
+
+def ensure_projects_dir() -> str:
+    os.makedirs(DEFAULT_PROJECTS_DIR, exist_ok=True)
+    return DEFAULT_PROJECTS_DIR
 
 
 # --------------------------------------------------------------------------
@@ -681,7 +692,8 @@ class MainWindow(QMainWindow):
             pl.setSpacing(6)
             lst = QListWidget(page)
             lst.itemDoubleClicked.connect(
-                lambda it, k=kind: self._insert_material(k, it.text()))
+                lambda it, k=kind: self._insert_material(
+                    k, it.data(Qt.ItemDataRole.UserRole)))
             lst.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             lst.customContextMenuRequested.connect(
                 lambda pos, k=kind: self._show_material_menu(k, pos))
@@ -731,6 +743,8 @@ class MainWindow(QMainWindow):
                                   lambda: self.editor.redo())
         self.act_find = self._act("查找", "Ctrl+F", self.toggle_find)
         self.act_replace = self._act("替换", "Ctrl+H", self.toggle_find)
+        self.act_search_all = self._act("跨章节搜索…", "Ctrl+Shift+F",
+                                        self.search_all)
 
         self.act_dialogue = self._act("角色面板", "Ctrl+K",
                                       self.pick_character)
@@ -876,7 +890,8 @@ class MainWindow(QMainWindow):
         m_edit = self.menuBar().addMenu("编辑")
         m_edit.addActions([self.act_undo, self.act_redo])
         m_edit.addSeparator()
-        m_edit.addActions([self.act_find, self.act_replace])
+        m_edit.addActions([self.act_find, self.act_replace,
+                           self.act_search_all])
 
         m_ins = self.menuBar().addMenu("插入")
         m_ins.addActions([self.act_dialogue, self.act_bg, self.act_bgm,
@@ -1235,10 +1250,7 @@ class MainWindow(QMainWindow):
     def _show_material_menu(self, kind, pos):
         lst = self.mat_lists[kind]
         item = lst.itemAt(pos)
-        name = None
-        if item:
-            lst.setCurrentItem(item)
-            name = item.text()
+        name = (item.data(Qt.ItemDataRole.UserRole) if item else None)
         menu = QMenu(self)
         if name:
             a = menu.addAction("插入到正文")
@@ -1252,10 +1264,46 @@ class MainWindow(QMainWindow):
             a = menu.addAction("删除")
             a.triggered.connect(lambda: self._delete_material(kind, name))
             menu.addSeparator()
+            a = menu.addAction("关联文件…")
+            a.triggered.connect(
+                lambda: self._link_material_file(kind, name))
+            if self.project.material_file(kind, name):
+                a = menu.addAction("打开关联文件")
+                a.triggered.connect(
+                    lambda: self._open_material_file(kind, name))
+                a = menu.addAction("移除关联")
+                a.triggered.connect(
+                    lambda: self._unlink_material_file(kind, name))
+            menu.addSeparator()
             a = menu.addAction("复制名称")
             a.triggered.connect(
                 lambda: QApplication.clipboard().setText(name))
         menu.exec(lst.viewport().mapToGlobal(pos))
+
+    def _link_material_file(self, kind, name):
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"关联{MATERIAL_LABELS[kind]}文件", "",
+            "媒体文件 (*.png *.jpg *.jpeg *.bmp *.webp *.gif "
+            "*.ogg *.mp3 *.wav *.wmv *.mp4);;所有文件 (*)")
+        if path:
+            self.project.set_material_file(kind, name, path)
+            self._refresh_material_lists()
+            self.dirty = True
+
+    def _open_material_file(self, kind, name):
+        path = self.project.material_file(kind, name)
+        if path and os.path.exists(path):
+            try:
+                os.startfile(path)      # Windows 默认程序打开
+            except OSError:
+                QMessageBox.information(self, "提示", "无法打开文件")
+        else:
+            QMessageBox.information(self, "提示", "未关联文件或文件不存在")
+
+    def _unlink_material_file(self, kind, name):
+        self.project.set_material_file(kind, name, "")
+        self._refresh_material_lists()
+        self.dirty = True
 
     def _add_material_dialog(self, kind):
         name, ok = QInputDialog.getText(
@@ -1710,9 +1758,17 @@ class MainWindow(QMainWindow):
 
     def _refresh_material_lists(self):
         for kind, lst in self.mat_lists.items():
-            cur = lst.currentItem().text() if lst.currentItem() else ""
+            cur = (lst.currentItem().data(Qt.ItemDataRole.UserRole)
+                   if lst.currentItem() else "")
             lst.clear()
-            lst.addItems(self.project.materials.get(kind, []))
+            for name in self.project.materials.get(kind, []):
+                item = QListWidgetItem(name)
+                item.setData(Qt.ItemDataRole.UserRole, name)
+                path = self.project.material_file(kind, name)
+                if path:
+                    item.setText(f"{name} 📎")
+                    item.setToolTip(path)
+                lst.addItem(item)
             if cur:
                 items = lst.findItems(cur, Qt.MatchFlag.MatchExactly)
                 if items:
@@ -1728,6 +1784,19 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 查找 / 面板切换
     # ------------------------------------------------------------------
+    def search_all(self):
+        """跨章节搜索:结果双击后跳转章节并定位到行。"""
+        dlg = SearchDialog(self.project, self)
+        if dlg.exec() and dlg.selected():
+            cid, line_no = dlg.selected()
+            self.open_chapter(cid)
+            block = self.editor.document().findBlockByNumber(max(line_no - 1, 0))
+            cursor = self.editor.textCursor()
+            cursor.setPosition(block.position())
+            self.editor.setTextCursor(cursor)
+            self.editor.centerCursor()
+            self.editor.setFocus()
+
     def toggle_find(self):
         if self.find_bar.isVisible():
             self.find_bar.hide()
@@ -1814,8 +1883,10 @@ class MainWindow(QMainWindow):
         self.settings.setValue("recent_projects", _json.dumps(paths[:8]))
 
     def save_project_as(self):
+        ensure_projects_dir()
         path, _ = QFileDialog.getSaveFileName(
-            self, "另存为", f"{self.project.title}.json",
+            self, "另存为",
+            os.path.join(DEFAULT_PROJECTS_DIR, f"{self.project.title}.json"),
             "VN Studio 项目 (*.json)")
         if not path:
             return
@@ -1844,8 +1915,10 @@ class MainWindow(QMainWindow):
             return
         if not self._confirm_discard():
             return
+        ensure_projects_dir()
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开项目", "", "VN Studio 项目 (*.json)")
+            self, "打开项目", DEFAULT_PROJECTS_DIR,
+            "VN Studio 项目 (*.json)")
         if not path:
             return
         try:
@@ -2011,8 +2084,10 @@ class MultiProjectWindow(QMainWindow):
         return opened
 
     def open_project_tab(self):
+        ensure_projects_dir()
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开项目", "", "VN Studio 项目 (*.json)")
+            self, "打开项目", DEFAULT_PROJECTS_DIR,
+            "VN Studio 项目 (*.json)")
         if not path:
             return
         try:

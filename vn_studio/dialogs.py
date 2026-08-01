@@ -5,8 +5,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QMessageBox, QPushButton, QTabWidget, QTextEdit,
-    QVBoxLayout, QWidget,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
+    QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from storage import (
@@ -253,12 +253,86 @@ class FindBar(QWidget):
 
 
 # --------------------------------------------------------------------------
-# 导出:txt / markdown / docx
+# 跨章节全文搜索
+# --------------------------------------------------------------------------
+
+class SearchDialog(QDialog):
+    """跨章节搜索:遍历所有章节正文,列出命中行,双击跳转。"""
+
+    def __init__(self, project: Project, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.project = project
+        self._selected: tuple[str, int] | None = None   # (chapter_id, line_no)
+        self.setWindowTitle("跨章节搜索")
+        self.setModal(True)
+        self.resize(560, 420)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(8)
+
+        row = QHBoxLayout()
+        self.query_edit = QLineEdit(self)
+        self.query_edit.setPlaceholderText("输入关键词,搜索全部章节…")
+        btn = QPushButton("搜索", self)
+        row.addWidget(self.query_edit, 1)
+        row.addWidget(btn)
+        lay.addLayout(row)
+
+        self.result_list = QListWidget(self)
+        self.result_list.setWordWrap(True)
+        lay.addWidget(self.result_list, 1)
+
+        self.lbl_count = QLabel("", self)
+        self.lbl_count.setObjectName("hint")
+        lay.addWidget(self.lbl_count)
+
+        self.query_edit.returnPressed.connect(self.run_search)
+        btn.clicked.connect(self.run_search)
+        self.result_list.itemDoubleClicked.connect(self._jump)
+        self.query_edit.setFocus()
+
+    def run_search(self):
+        q = self.query_edit.text().strip()
+        self.result_list.clear()
+        if not q:
+            self.lbl_count.setText("")
+            return
+        ql = q.lower()
+        hits = 0
+        for ch in self.project.chapters:
+            if ql in ch.title.lower():
+                self._add(ch.id, 0, f"[标题] {ch.title}")
+                hits += 1
+            for i, line in enumerate(ch.content.split("\n")):
+                if ql in line.lower():
+                    self._add(ch.id, i + 1, line.strip())
+                    hits += 1
+        self.lbl_count.setText(f"共 {hits} 处命中")
+
+    def _add(self, cid: str, line_no: int, text: str):
+        ch = self.project.chapter_by_id(cid)
+        item = QListWidgetItem(
+            f"{ch.title if ch else '?'} · 第{line_no}行\n    {text[:80]}")
+        item.setData(Qt.ItemDataRole.UserRole, (cid, line_no))
+        self.result_list.addItem(item)
+
+    def _jump(self, item):
+        self._selected = item.data(Qt.ItemDataRole.UserRole)
+        self.accept()
+
+    def selected(self) -> tuple[str, int] | None:
+        return self._selected
+
+
+# --------------------------------------------------------------------------
+# 导出:txt / markdown / docx / rpy
 # --------------------------------------------------------------------------
 
 EXPORT_FORMATS = [("txt", "纯文本 (.txt)"), ("md", "Markdown (.md)"),
-                  ("docx", "Word 文档 (.docx)")]
-EXPORT_EXT = {"txt": ".txt", "md": ".md", "docx": ".docx"}
+                  ("docx", "Word 文档 (.docx)"),
+                  ("rpy", "Ren'Py 脚本 (.rpy)")]
+EXPORT_EXT = {"txt": ".txt", "md": ".md", "docx": ".docx", "rpy": ".rpy"}
 
 
 def _chapter_depth(chapters, ch) -> int:
@@ -303,6 +377,57 @@ def write_export(path: str, fmt: str, chapters, chapters_all) -> str:
                 doc.add_paragraph(line)
         doc.save(path)
         return f"已导出 Word 文档,{len(chapters)} 个章节"
+    if fmt == "rpy":
+        import re
+        out = []
+        char_ids: dict[str, str] = {}     # 角色名 -> cN
+        char_defs: list[tuple[str, str]] = []   # (cN, 显示名)
+
+        def safe_token(s: str) -> str:
+            # 保留中英文/数字/下划线,其余替换为下划线(Ren'Py 语法安全)
+            return re.sub(r"[^\w\u4e00-\u9fff]", "_", s)
+
+        for idx, ch in enumerate(chapters, 1):
+            out.append(f"label ch{idx}:")
+            out.append(f"    # {ch.title}")
+            for raw in ch.content.split("\n"):
+                line = raw.strip()
+                if not line:
+                    continue
+                m = re.match(r"^\[(bg|bgm|sfx):(.+?)\]$", line)
+                if m:
+                    kind, name = m.group(1), m.group(2).strip()
+                    name = safe_token(name)
+                    if kind == "bg":
+                        out.append(f"    scene {name}")
+                    elif kind == "bgm":
+                        out.append(f'    play music "{name}"')
+                    else:
+                        out.append(f'    play sound "{name}"')
+                    continue
+                # 三种对话格式:「角色」:「」/ 角色:「」/ 角色: 内容
+                m = (re.match(r"^「(.+?)」:「(.+?)」$", line)
+                     or re.match(r"^(.+?):「(.+?)」$", line)
+                     or re.match(r"^(.+?):\s*(.+)$", line))
+                if m and not m.group(1).startswith("["):
+                    role = m.group(1).strip()
+                    text = m.group(2).strip()
+                    cid = char_ids.get(role)
+                    if cid is None:
+                        cid = f"c{len(char_ids) + 1}"
+                        char_ids[role] = cid
+                        char_defs.append((cid, role))
+                    out.append(f'    {cid} "{text}"')
+                    continue
+                out.append(
+                    f'    narrator "{line.replace(chr(34), chr(39))}"')
+            out.append("    return\n")
+        header = [f'define {cid} = Character("{name.replace(chr(34), chr(39))}")'
+                  for cid, name in char_defs]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(header + [""] + [out and "\n".join(out) or ""]))
+        return (f"已导出 Ren'Py 脚本,{len(chapters)} 个章节,"
+                f"{len(char_defs)} 个角色")
     raise ValueError(f"未知导出格式: {fmt}")
 
 

@@ -53,6 +53,7 @@ class Project:
     title: str = "未命名项目"
     characters: list[str] = field(default_factory=list)
     materials: dict = field(default_factory=lambda: {k: [] for k in MATERIAL_KINDS})
+    material_files: dict = field(default_factory=dict)  # {kind: {name: 文件路径}}
     chapters: list[Chapter] = field(default_factory=list)
 
     # ---------- 章节 ----------
@@ -113,8 +114,21 @@ class Project:
     def remove_material(self, kind: str, name: str) -> bool:
         if kind in self.materials and name in self.materials[kind]:
             self.materials[kind].remove(name)
+            self.set_material_file(kind, name, "")   # 连带移除文件关联
             return True
         return False
+
+    # ---------- 素材文件关联 ----------
+    def material_file(self, kind: str, name: str) -> str:
+        return self.material_files.get(kind, {}).get(name, "")
+
+    def set_material_file(self, kind: str, name: str, path: str):
+        """设置/更新素材关联文件;path 为空表示移除关联。"""
+        files = self.material_files.setdefault(kind, {})
+        if path:
+            files[name] = path
+        else:
+            files.pop(name, None)
 
     # ---------- 序列化 ----------
     def to_dict(self) -> dict:
@@ -123,6 +137,7 @@ class Project:
             "title": self.title,
             "characters": self.characters,
             "materials": {k: self.materials.get(k, []) for k in MATERIAL_KINDS},
+            "material_files": self.material_files,
             "chapters": [c.to_dict() for c in self.chapters],
         }
 
@@ -132,6 +147,8 @@ class Project:
         p.characters = list(d.get("characters", []))
         mats = d.get("materials", {})
         p.materials = {k: list(mats.get(k, [])) for k in MATERIAL_KINDS}
+        mf = d.get("material_files", {})
+        p.material_files = {k: dict(v) for k, v in mf.items()}
         p.chapters = [Chapter.from_dict(c) for c in d.get("chapters", [])]
         return p
 
