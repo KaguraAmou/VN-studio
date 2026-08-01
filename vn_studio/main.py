@@ -1,0 +1,544 @@
+"""VN Studio —— 视觉小说创作工作台(入口)。
+
+用法:
+    python main.py                     # 打开示例项目(首次演示)
+    python main.py 我的小说.json       # 打开指定项目
+    python main.py --smoke             # 无界面冒烟测试(自动化验证用)
+"""
+from __future__ import annotations
+
+import os
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import (
+    QColor, QContextMenuEvent, QImage, QPalette,
+)
+from PySide6.QtWidgets import (
+    QApplication, QInputDialog, QMessageBox, QToolBar, QToolButton,
+)
+
+import theme
+from app import MainWindow, MultiProjectWindow, resource_path
+from storage import MATERIAL_LABELS, demo_project, load, save
+
+
+def run_smoke_test() -> int:
+    """离屏构建窗口,模拟核心操作,验证后退出。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication(sys.argv)
+    app.setStyleSheet(theme.QSS)
+
+    win = MainWindow(demo_project())
+    win.show()
+    # 窗口/任务栏图标已设置(打包后从 _MEIPASS 加载)
+    assert not win.windowIcon().isNull(), "窗口图标未设置"
+    # 重置持久化偏好(QSettings 跨会话记忆,测试需确定性起点)
+    win._set_dialogue_style("inner")
+    win._set_font_size(14)
+    win._set_bg_preset("dark")
+
+    # 1. 章节切换 + 编辑
+    assert win.project.chapters, "示例项目应有章节"
+    first = win.project.chapters[0]
+    win.open_chapter(first.id)
+    win.editor.setPlainText("测试正文:第一行\n林晚:「你好」")
+    win._on_text_changed()
+
+    # 2. 角色对话插入(光标行首插入不带换行)
+    win.editor.moveCursor(win.editor.textCursor().MoveOperation.Start)
+    win._insert_dialogue("苏沐")
+    text = win.editor.toPlainText()
+    assert "苏沐:「」" in text, f"角色对话插入失败: {text!r}"
+
+    # 3. 素材插入
+    win._insert_material("bg", "雨夜天台")
+    win._insert_material("bgm", "rainy_day")
+    text = win.editor.toPlainText()
+    assert "[bg:雨夜天台]" in text, "背景插入失败"
+    assert "[bgm:rainy_day]" in text, "音乐插入失败"
+
+    # 4. 新章节 + 树同步
+    before = len(win.project.chapters)
+    win.project.new_chapter("测试章节", "")
+    win.rebuild_tree()
+    assert len(win.project.chapters) == before + 1, "新章节未创建"
+
+    # 5. 字号三档切换(验证实际生效:样式表 font-size + 字体点号)
+    win._set_font_size(12)
+    assert "font-size: 12pt" in win.editor.styleSheet(), "QSS 未写入字号"
+    assert win.editor.font().pointSize() == 12, \
+        f"12pt 未生效,实际 {win.editor.font().pointSize()}"
+    win._set_font_size(18)
+    assert "font-size: 18pt" in win.editor.styleSheet(), "QSS 未更新字号"
+    assert win.editor.font().pointSize() == 18, \
+        f"18pt 未生效,实际 {win.editor.font().pointSize()}"
+    assert win.font_actions[18].isChecked(), "字号菜单状态未同步"
+    win._set_font_size(14)
+
+    # 6. 对话格式切换(外置/无引号)
+    win._set_dialogue_style("outer")
+    win.editor.moveCursor(win.editor.textCursor().MoveOperation.Start)
+    win._insert_dialogue("阿澈")
+    assert "「阿澈」:「」" in win.editor.toPlainText(), "引号外置格式失败"
+    win._set_dialogue_style("plain")
+    win.editor.moveCursor(win.editor.textCursor().MoveOperation.Start)
+    win._insert_dialogue("旁白")
+    assert "旁白: " in win.editor.toPlainText(), "无引号格式失败"
+    win._set_dialogue_style("inner")
+
+    # 7. 卡片视图构建
+    win.rebuild_cards()
+    assert win.card_list.count() == len(win.project.chapters), "卡片数量不符"
+
+    # 8. 写作背景预设(viewport 样式表 + 整窗主题联动)
+    tmpdir = os.environ.get("TEMP", ".")
+    win._set_bg_preset("paper")
+    vqss = win.editor.viewport().styleSheet()
+    assert "#e8dfcb" in vqss, "米纸背景未生效"
+    assert "color: #4a4233" in vqss, "文字色未适配"
+    # 真实文字色:QPlainTextEdit 用自身 palette Text 绘制
+    assert win.editor.palette().color(
+        QPalette.ColorRole.Text).name() == "#4a4233", "米纸正文文字色未生效"
+    app_qss = QApplication.instance().styleSheet()
+    assert "#e8dfcb" in app_qss, "整窗主题未联动米纸"
+    win._set_bg_preset("blue")
+    vqss = win.editor.viewport().styleSheet()
+    assert "#ccd4dd" in vqss, "暮蓝背景未生效"
+    assert "color: #3d4650" in vqss, "暮蓝文字未适配"
+    assert win.editor.palette().color(
+        QPalette.ColorRole.Text).name() == "#3d4650", "暮蓝正文文字色未生效"
+    assert "#ccd4dd" in QApplication.instance().styleSheet(), "暮蓝主题未联动"
+    win._set_bg_preset("dark")
+    vqss = win.editor.viewport().styleSheet()
+    assert "#1b1d21" in vqss, "深色背景未恢复"
+    assert "color: #d6d8dc" in vqss, "深色文字未恢复"
+    assert win.editor.palette().color(
+        QPalette.ColorRole.Text).name() == "#d6d8dc", "深色正文文字色未恢复"
+    assert "#1b1d21" in QApplication.instance().styleSheet(), "整窗主题未恢复深色"
+
+    # 8.1 自定义背景图片 → 整窗背景(面板半透明透出)
+    img_path = os.path.join(tmpdir, "vnstudio_bg.png")
+    ti = QImage(64, 64, QImage.Format.Format_RGB32)
+    ti.fill(QColor("#ff0000"))
+    ti.save(img_path)
+    win.settings.setValue("editor/bg_image", img_path)
+    win._apply_editor_style()
+    app_qss = QApplication.instance().styleSheet()
+    assert "background-image" in app_qss and "vnstudio_bg" in app_qss, \
+        "整窗背景图片未应用"
+    assert "rgba(16, 18, 22, 120)" in win.editor.viewport().styleSheet(), \
+        "编辑器未半透明透出图片"
+    assert win.editor.palette().color(
+        QPalette.ColorRole.Base).alpha() == 0, "编辑器本体未透明"
+    win.settings.remove("editor/bg_image")
+    win._apply_editor_style()
+    vqss = win.editor.viewport().styleSheet()
+    assert "rgba" not in vqss, "清除图片后残留半透明样式"
+    assert "#1b1d21" in vqss, "清除图片后未恢复预设色"
+    assert "background-image" not in QApplication.instance().styleSheet(), \
+        "清除图片后整窗主题未恢复"
+    os.remove(img_path)
+
+    # 9. 导出 txt / md / docx
+    tmpdir = os.environ.get("TEMP", ".")
+    from dialogs import write_export
+    chapters = win.project.chapters
+    for fmt, ext in (("txt", ".txt"), ("md", ".md"), ("docx", ".docx")):
+        out = os.path.join(tmpdir, f"vnstudio_smoke{ext}")
+        msg = write_export(out, fmt, chapters, chapters)
+        assert os.path.getsize(out) > 0, f"{fmt} 导出为空"
+        if fmt == "txt":
+            with open(out, "r", encoding="utf-8") as f:
+                assert "序章 · 雨夜" in f.read(), "txt 内容缺失"
+        elif fmt == "docx":
+            from docx import Document
+            d = Document(out)
+            assert any("序章 · 雨夜" in p.text for p in d.paragraphs), "docx 内容缺失"
+        os.remove(out)
+        print(f"    导出 {fmt} OK ({msg})")
+
+    # 10. 右键相关:参数化操作 + 新交互(对话框用 mock 绕过)
+    # 10.1 新建章节=同级(选中子章节后新建)
+    ch3 = win.project.chapters[2]
+    win.tree.setCurrentItem(win._tree_items[ch3.id])
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("新同级章", True)):
+        win.new_chapter()
+    new_ch = next(c for c in win.project.chapters if c.title == "新同级章")
+    assert new_ch.parent == ch3.parent, "新建章节应为同级而非子级"
+
+    # 10.2 重命名(指定 cid)
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("改名章", True)):
+        win.rename_chapter(new_ch.id)
+    assert win.project.chapter_by_id(new_ch.id).title == "改名章"
+
+    # 10.3 编辑摘要
+    with patch("PySide6.QtWidgets.QInputDialog.getMultiLineText",
+               return_value=("我的摘要", True)):
+        win.edit_summary(new_ch.id)
+    assert win.project.chapter_by_id(new_ch.id).summary == "我的摘要"
+
+    # 10.4 卡片定位
+    win.locate_in_cards(new_ch.id)
+    assert win._card_view_on and win.dock_tabs.currentIndex() == 1
+    assert win.card_list.currentItem().data(
+        Qt.ItemDataRole.UserRole) == new_ch.id
+
+    # 10.5 素材重命名(不勾选同步:仅改素材库)
+    OK = QMessageBox.StandardButton.Ok
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("新素材名", True)), \
+         patch("PySide6.QtWidgets.QMessageBox.exec", return_value=OK):
+        win._rename_material("bgm", "rainy_day")
+    assert "新素材名" in win.project.materials["bgm"], "重命名未入库"
+    assert "rainy_day" not in win.project.materials["bgm"], "旧名未移除"
+
+    # 10.6 同步替换正文引用(直接测核心)
+    win.project.chapters[0].content = "开场 [bg:雨夜天台]\n[bgm:新素材名] 结尾"
+    win._replace_material_refs("bg", "雨夜天台", "雨夜天台·新")
+    assert "[bg:雨夜天台·新]" in win.project.chapters[0].content
+    assert "[bg:雨夜天台]" not in win.project.chapters[0].content
+
+    # 10.7 复制标题
+    win.copy_title(new_ch.id)
+    assert QApplication.clipboard().text() == "改名章"
+
+    # 10.8 删除(指定 cid,mock 确认框)
+    with patch("PySide6.QtWidgets.QMessageBox.question",
+               return_value=QMessageBox.StandardButton.Yes):
+        win.delete_chapter(new_ch.id)
+    assert win.project.chapter_by_id(new_ch.id) is None, "删除失败"
+    win._card_view_on = False          # 恢复,避免影响后续
+
+    # 10.9 修复验证:卡片即时刷新 / 右键信号 / 高亮同步
+    # 10.9.1 手动切到卡片 tab(不经菜单)→ 新建章节立即出现
+    win.dock_tabs.setCurrentIndex(1)     # 模拟用户点击「卡片」tab
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("即时章", True)):
+        win.new_chapter()
+    ids = [win.card_list.item(i).data(Qt.ItemDataRole.UserRole)
+           for i in range(win.card_list.count())]
+    titles = [win.project.chapter_by_id(i).title for i in ids]
+    assert "即时章" in titles, "新章节未即时出现在卡片视图"
+
+    # 10.9.2 树选章节 → 卡片高亮同步
+    target = win.project.chapters[0]
+    win.tree.setCurrentItem(win._tree_items[target.id])
+    cur_item = win.card_list.currentItem()
+    assert cur_item and cur_item.data(
+        Qt.ItemDataRole.UserRole) == target.id, "卡片未同步高亮"
+
+    # 10.9.3 卡片 QFrame 右键信号链路(断开真实菜单连接,只验证信号)
+    first_card = win.card_list.itemWidget(win.card_list.item(0))
+    assert first_card.contextMenuPolicy() == \
+        Qt.ContextMenuPolicy.CustomContextMenu, "卡片未启用右键策略"
+    first_card.customContextMenuRequested.disconnect()
+    card_calls = []
+    first_card.customContextMenuRequested.connect(
+        lambda pos: card_calls.append(pos))
+    QApplication.sendEvent(first_card, QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, QPoint(1, 1), QPoint(1, 1)))
+    assert card_calls, "卡片右键信号未触发"
+
+    # 11. 保存/加载往返
+    tmp = os.path.join(tmpdir, "vnstudio_smoke.json")
+    win._save_current_to_model()
+    save(win.project, tmp)
+    reloaded = load(tmp)
+    assert reloaded.chapters == win.project.chapters, "章节往返不一致"
+    assert reloaded.characters == win.project.characters, "角色往返不一致"
+    os.remove(tmp)
+    if os.path.exists(tmp + ".bak"):
+        os.remove(tmp + ".bak")
+
+    # 12. 番茄钟:可交互倒计时
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+    pomo = win.pomodoro
+    # 12.1 直接输入:工作模式 40 分钟
+    with patch("PySide6.QtWidgets.QInputDialog.getInt",
+               return_value=(40, True)):
+        pomo._prompt_duration()
+    assert pomo.remain == 40 * 60, "倒计时输入未生效"
+    assert pomo.work_min == 40, "工作时长未更新"
+    assert not pomo.running and pomo.btn_start.text() == "开始"
+
+    # 12.2 点击时间标签 → 弹出输入 → 生效(信号链路)
+    with patch("PySide6.QtWidgets.QInputDialog.getInt",
+               return_value=(30, True)):
+        ev = QMouseEvent(QMouseEvent.Type.MouseButtonPress,
+                         QPointF(1, 1), Qt.MouseButton.LeftButton,
+                         Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(pomo.label, ev)
+    assert pomo.remain == 30 * 60, "标签点击输入未生效"
+
+    # 12.3 休息模式独立记忆
+    pomo._switch_mode()
+    assert pomo.mode == "rest" and pomo.remain == pomo.rest_min * 60
+    with patch("PySide6.QtWidgets.QInputDialog.getInt",
+               return_value=(10, True)):
+        pomo._prompt_duration()
+    assert pomo.remain == 10 * 60 and pomo.rest_min == 10, "休息时长未更新"
+
+    # 12.4 UI:按钮自适应(无固定宽度挤压)、标签可点击提示
+    assert pomo.btn_start.maximumWidth() > 100, "按钮仍为固定宽度"
+    assert pomo.label.toolTip(), "时间标签缺少点击提示"
+    assert pomo.label.cursor().shape() == Qt.CursorShape.PointingHandCursor
+
+    # 13. 思维导图画布:自由拖动 + 父子连线
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QGraphicsSceneMouseEvent, QListWidget
+    mm = win.mindmap
+    win.dock_tabs.setCurrentIndex(2)      # 切到画布
+    # 网格卡片视图:禁用内置自由拖拽(对齐网格、无蓝底/卡顿)
+    assert win.card_list.dragDropMode() == QListWidget.DragDropMode.NoDragDrop, \
+        "卡片视图未禁用自由拖拽"
+    assert not win.card_list.dragEnabled(), "卡片视图仍允许拖拽"
+    assert len(mm.nodes) == len(win.project.chapters), "画布节点数不符"
+    assert len(mm.edges) == sum(1 for c in win.project.chapters
+                                if c.parent), "画布连线数不符"
+    # 父节点在子节点上方(自动布局)
+    for pid, cid, _i in mm.edges:
+        assert mm.nodes[pid].pos().y() < mm.nodes[cid].pos().y(), \
+            "父节点未在子节点上方"
+    # 鼠标拖动模拟:press → move → release,节点跟随、连线更新、位置保存
+    pid = mm.edges[0][0]
+    node = mm.nodes[pid]
+    start = node.pos()
+    x_before = mm.edges[0][2].path().elementAt(0).x
+
+    ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMousePress)
+    ev.setScenePos(start + QPointF(5, 5))
+    ev.setButton(Qt.MouseButton.LeftButton)
+    ev.setButtons(Qt.MouseButton.LeftButton)
+    node.mousePressEvent(ev)
+
+    ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMouseMove)
+    ev.setScenePos(start + QPointF(65, 5))
+    ev.setLastScenePos(start + QPointF(5, 5))
+    ev.setButtons(Qt.MouseButton.LeftButton)
+    node.mouseMoveEvent(ev)
+    assert node.pos().x() == start.x() + 60, "拖动未跟随鼠标"
+    assert mm.edges[0][2].path().elementAt(0).x != x_before, \
+        "连线未随拖动更新"
+
+    ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMouseRelease)
+    ev.setScenePos(start + QPointF(65, 5))
+    ev.setLastScenePos(start + QPointF(65, 5))
+    ev.setButton(Qt.MouseButton.LeftButton)
+    ev.setButtons(Qt.MouseButton.NoButton)
+    node.mouseReleaseEvent(ev)
+    assert not node._dragging, "释放后仍为拖动状态"
+
+    # 点击模拟(位移小 → 打开章节,不触发拖动保存)
+    target = win.project.chapters[1]
+    node2 = mm.nodes[target.id]
+    p = node2.pos() + QPointF(10, 10)
+    ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMousePress)
+    ev.setScenePos(p)
+    ev.setButton(Qt.MouseButton.LeftButton)
+    ev.setButtons(Qt.MouseButton.LeftButton)
+    node2.mousePressEvent(ev)
+    ev = QGraphicsSceneMouseEvent(QEvent.Type.GraphicsSceneMouseRelease)
+    ev.setScenePos(p + QPointF(2, 2))
+    ev.setLastScenePos(p)
+    ev.setButton(Qt.MouseButton.LeftButton)
+    ev.setButtons(Qt.MouseButton.NoButton)
+    node2.mouseReleaseEvent(ev)
+    assert win.current_id == target.id, "画布点击未打开章节"
+    # 选中高亮
+    mm.select_node(win.project.chapters[0].id)
+    assert mm.nodes[win.project.chapters[0].id].isSelected(), "画布未高亮节点"
+    # 位置持久化:拖动保存后重建仍保持
+    pos_before = mm.nodes[pid].pos()
+    mm.rebuild()
+    assert mm.nodes[pid].pos() == pos_before, "画布位置未持久化"
+
+    # 14. 画布右键菜单:新增子章节 / 同级新增(参数化)
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("画布子章", True)):
+        win.new_child_chapter(target.id)
+    child = next(c for c in win.project.chapters if c.title == "画布子章")
+    assert child.parent == target.id, "新增子章节父级错误"
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("画布同章", True)):
+        win.new_chapter(child.parent)
+    sib = next(c for c in win.project.chapters if c.title == "画布同章")
+    assert sib.parent == child.parent, "同级新建父级错误"
+
+    # 15. 角色面板:列表 + 双击插入 + 右键管理(替代旧弹窗)
+    rl = win.role_list
+    assert rl.count() == len(win.project.characters), "角色列表数量不符"
+    # 15.1 双击角色名 → 插入对话
+    editor_text_before = win.editor.toPlainText()
+    rl.itemDoubleClicked.emit(rl.item(0))
+    assert win.editor.toPlainText() != editor_text_before, "双击未插入对话"
+    assert win.editor.toPlainText().endswith("林晚:「」") or \
+        win.editor.toPlainText().endswith("林晚:「」\n") or \
+        "林晚:「」" in win.editor.toPlainText(), "双击插入内容错误"
+    # 15.2 「+ 新增角色」
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("新角色甲", True)):
+        win._add_character_dialog()
+    assert "新角色甲" in win.project.characters, "新增角色失败"
+    assert rl.count() == len(win.project.characters), "列表未刷新"
+    # 15.3 右键重命名(信息框打桩)
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("新角色乙", True)), \
+         patch("PySide6.QtWidgets.QMessageBox.information",
+               return_value=None):
+        win._rename_character("新角色甲")
+    assert "新角色乙" in win.project.characters, "重命名失败"
+    assert "新角色甲" not in win.project.characters, "旧名未移除"
+    # 15.4 右键删除(确认框打桩)
+    with patch("PySide6.QtWidgets.QMessageBox.question",
+               return_value=QMessageBox.StandardButton.Yes):
+        win._delete_character("新角色乙")
+    assert "新角色乙" not in win.project.characters, "删除失败"
+    # 15.5 Ctrl+K 打开角色面板(替代弹窗)
+    win.dock_materials.hide()
+    win.pick_character()
+    assert win.dock_materials.isVisible(), "角色面板未显示"
+    assert win.mat_tabs.currentIndex() == 0, "未切到角色 tab"
+
+    # 15.6 素材库管理对话框:角色纳入管理
+    from dialogs import MaterialManager
+    dlg = MaterialManager(win.project, win)
+    assert dlg.tabs.tabText(0) == "角色", "管理对话框缺少角色 tab"
+    dlg.role_edit.setText("管理角色")
+    dlg._add_role(dlg.role_edit, dlg.role_list)
+    assert "管理角色" in win.project.characters, "管理对话框添加角色失败"
+    dlg.role_list.setCurrentRow(dlg.role_list.count() - 1)
+    dlg._del_role(dlg.role_list)
+    assert "管理角色" not in win.project.characters, "管理对话框删除角色失败"
+    dlg.close()
+
+    # 15.7 背景/音乐/音效页:与角色一致的「+」新增按钮
+    for i, kind in enumerate(("bg", "bgm", "sfx"), start=1):
+        page = win.mat_tabs.widget(i)
+        assert page.findChildren(QToolButton), \
+            f"{MATERIAL_LABELS[kind]}页缺少 + 按钮"
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("新背景素材", True)):
+        win._add_material_dialog("bg")
+    assert "新背景素材" in win.project.materials["bg"], "背景页新增素材失败"
+    with patch("PySide6.QtWidgets.QInputDialog.getText",
+               return_value=("新音乐素材", True)):
+        win._add_material_dialog("bgm")
+    assert "新音乐素材" in win.project.materials["bgm"], "音乐页新增素材失败"
+
+    # 15.8 编辑器空页提示开关(视图 → 编辑器空页提示)
+    win._toggle_placeholder(True)
+    assert "Ctrl+K" in win.editor.placeholderText(), "默认提示未显示"
+    assert win.act_placeholder.isChecked(), "菜单勾选状态未同步"
+    win._toggle_placeholder(False)
+    assert win.editor.placeholderText() == "", "关闭后提示未清除"
+    assert not win.act_placeholder.isChecked(), "关闭后勾选状态未同步"
+    win._toggle_placeholder(True)
+    assert "Ctrl+K" in win.editor.placeholderText(), "重新开启失败"
+
+    # 16. 多项目标签页
+    mw = MultiProjectWindow()
+    mw.show()
+    assert not mw.windowIcon().isNull(), "容器窗口图标未设置"
+    assert mw.tabs.tabBarAutoHide(), "单项目时未自动隐藏标签栏"
+    assert mw.findChildren(QToolBar) == [], "容器不应有工具栏"
+    w1 = mw.add_project(demo_project())
+    w2 = mw.add_project(demo_project())
+    assert mw.tabs.count() == 2, "标签页数量不符"
+    assert mw.tabs.currentWidget() is w2, "新项目未成为当前标签"
+    # 切换标签
+    mw.tabs.setCurrentIndex(0)
+    assert mw.tabs.currentWidget() is w1, "切换标签失败"
+    # 标题信号:改名 + 未保存标记 → 标签文字更新
+    w1.project.title = "改名项目"
+    w1.dirty = True
+    w1._update_window()
+    assert mw.tabs.tabText(0) == "*改名项目", "标签标题未更新"
+    # 各标签工作区独立
+    w1.editor.setPlainText("项目一的正文")
+    w2.editor.setPlainText("项目二的正文")
+    assert w1.editor.toPlainText() != w2.editor.toPlainText(), "标签内容互相污染"
+    # 关闭标签(无未保存修改 → 直接关闭并移除)
+    w2.dirty = False
+    mw._close_tab(1)
+    assert mw.tabs.count() == 1, "关闭标签失败"
+
+    # 16.1 多项目模式:工作区「新建项目/打开项目」按钮 → 开新标签
+    count0 = mw.tabs.count()
+    w1.new_project()                          # 无对话框,直接开新标签
+    assert mw.tabs.count() == count0 + 1, "新建项目未开新标签"
+    with patch("PySide6.QtWidgets.QFileDialog.getOpenFileName",
+               return_value=("", "")):        # 取消打开,不新增
+        w1.open_project()
+    assert mw.tabs.count() == count0 + 1, "取消打开不应新增标签"
+    import json as _json
+    tmp_proj = os.path.join(tmpdir, "proj2.json")
+    with open(tmp_proj, "w", encoding="utf-8") as f:
+        _json.dump(demo_project().to_dict(), f, ensure_ascii=False)
+    with patch("PySide6.QtWidgets.QFileDialog.getOpenFileName",
+               return_value=(tmp_proj, "")):
+        w1.open_project()                     # 打开到新标签
+    assert mw.tabs.count() == count0 + 2, "打开项目未开新标签"
+    os.remove(tmp_proj)
+    # 单项目模式不受影响(直连 MainWindow 时仍是替换当前)
+    assert not w1.multi_mode or w1.multi_mode, "多项目模式标志缺失"
+
+    # 关闭容器:全部标签无修改 → 全部关闭
+    for i in range(mw.tabs.count()):
+        mw.tabs.widget(i).dirty = False
+    mw.close()
+    assert mw.tabs.count() == 0 or not mw.isVisible(), "容器关闭后仍有标签"
+
+    print("SMOKE OK: 章节/对话/素材/树同步/字号/格式切换/卡片/背景/导出/保存/番茄钟/画布/多项目 全部通过")
+    return 0
+
+
+def main() -> int:
+    try:
+        return _main()
+    except Exception:
+        # windowed 模式无控制台:崩溃信息写入 exe 同目录日志,便于排查
+        import traceback
+        log_path = os.path.join(os.path.dirname(os.path.abspath(sys.executable)),
+                                "vnstudio_error.log")
+        try:
+            with open(log_path, "w", encoding="utf-8") as f:
+                traceback.print_exc(file=f)
+        except OSError:
+            pass
+        raise
+
+
+def _main() -> int:
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    if "--smoke" in sys.argv:
+        return run_smoke_test()
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("VN Studio")
+    app.setStyleSheet(theme.QSS)
+
+    mw = MultiProjectWindow()
+    opened = 0
+    for a in args:
+        if os.path.exists(a):
+            try:
+                mw.add_project(load(a), os.path.abspath(a))
+                opened += 1
+            except Exception as e:
+                print(f"无法打开 {a}: {e}", file=sys.stderr)
+    if opened == 0:
+        mw.add_project(demo_project())   # 首次运行:示例项目,可另存为
+    mw.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

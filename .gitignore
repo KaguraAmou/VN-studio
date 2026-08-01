@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 构建产物(exe 可重新打包;VNStudio.spec 保留供构建)
+build/
+dist/
+
+# 运行日志
+*.log
+vnstudio_error.log
+
+# 编辑器/系统
+.vscode/
+.idea/
+Thumbs.db
+
+# 本地杂项(不入库)
+notion-vn-writing-template.md
+reasonix.toml
