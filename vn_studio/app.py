@@ -237,6 +237,10 @@ PLACEHOLDER_HELP = (
     "  右侧按钮:大纲 可 并入 / 小窗 / 最小化"
 )
 
+# 可选的书写字体(默认取 EDITOR_FONT 第一个)
+FONT_FAMILIES = [
+    "Cascadia Mono", "微软雅黑", "宋体", "楷体", "黑体", "仿宋", "等线",
+]
 
 def make_card_widget(ch, parent=None) -> QFrame:
     """构建一张章节卡片:标题 / 摘要 / 字数。"""
@@ -511,6 +515,8 @@ class MainWindow(QMainWindow):
         # 用户偏好(字号 / 对话格式 / 写作背景),跨会话持久化
         self.settings = QSettings("VNStudio", "VNStudio")
         self.font_size = int(self.settings.value("editor/font_size", 14))
+        self.font_family = str(self.settings.value(
+            "editor/font_family", theme.EDITOR_FONT.split(",")[0].strip()))
         self.dialogue_style = str(
             self.settings.value("dialogue/style", DIALOGUE_DEFAULT_STYLE))
 
@@ -784,6 +790,18 @@ class MainWindow(QMainWindow):
             lambda i: self._set_font_size([12, 14, 18][i]))
         self._font_combo.setToolTip("文字大小")
 
+        # 书写字体:单选组
+        self.font_family_group = QActionGroup(self)
+        self.font_family_actions: dict[str, QAction] = {}
+        for name in FONT_FAMILIES:
+            a = QAction(name, self)
+            a.setCheckable(True)
+            a.setChecked(name == self.font_family)
+            a.triggered.connect(
+                lambda _=False, n=name: self._set_font_family(n))
+            self.font_family_group.addAction(a)
+            self.font_family_actions[name] = a
+
         # 对话格式:「」内置 / 外置 / 无引号
         self.style_group = QActionGroup(self)
         self.style_actions: dict[str, QAction] = {}
@@ -881,6 +899,8 @@ class MainWindow(QMainWindow):
         m_view.addActions([self.act_card_view, self.act_map_view])
         m_view.addSeparator()
         m_view.addAction(self.act_placeholder)
+        m_font = m_view.addMenu("书写字体")
+        m_font.addActions(list(self.font_family_actions.values()))
         m_size = m_view.addMenu("文字大小")
         m_size.addActions(list(self.font_actions.values()))
         m_bg = m_view.addMenu("写作背景")
@@ -932,7 +952,7 @@ class MainWindow(QMainWindow):
         - 字号 → editor 实例样式表(压过全局 QSS 的 font-size);
         - palette 方案不可行:Qt 样式表会接管并覆盖显式 setPalette。
         """
-        family = theme.EDITOR_FONT.split(",")[0].strip()
+        family = self.font_family
         # 背景部分(viewport 样式表)
         img = str(self.settings.value("editor/bg_image", ""))
         if img and os.path.exists(img):
@@ -1000,6 +1020,15 @@ class MainWindow(QMainWindow):
         for s, a in self.font_actions.items():
             a.setChecked(s == size)
         self._font_combo.setCurrentIndex([12, 14, 18].index(size))
+        self._apply_editor_style()
+
+    def _set_font_family(self, name: str):
+        if name == self.font_family:
+            return
+        self.font_family = name
+        self.settings.setValue("editor/font_family", name)
+        for n, a in self.font_family_actions.items():
+            a.setChecked(n == name)
         self._apply_editor_style()
 
     def _set_dialogue_style(self, key: str):
@@ -1765,6 +1794,24 @@ class MainWindow(QMainWindow):
         save(self.project, self.filepath)
         self.dirty = False
         self._update_window()
+        self._record_recent()
+
+    def _record_recent(self):
+        """把当前项目路径记入最近项目(下次启动自动恢复)。"""
+        if not self.filepath:
+            return
+        import json as _json
+        raw = str(self.settings.value("recent_projects", "[]"))
+        try:
+            paths = _json.loads(raw)
+        except Exception:
+            paths = []
+        if not isinstance(paths, list):
+            paths = []
+        if self.filepath in paths:
+            paths.remove(self.filepath)
+        paths.insert(0, self.filepath)
+        self.settings.setValue("recent_projects", _json.dumps(paths[:8]))
 
     def save_project_as(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -1812,6 +1859,7 @@ class MainWindow(QMainWindow):
         self.rebuild_tree()
         self._select_first_chapter()
         self._update_window()
+        self._record_recent()
 
     def _confirm_discard(self) -> bool:
         if not self.dirty:
@@ -1942,6 +1990,25 @@ class MultiProjectWindow(QMainWindow):
 
     def new_project_tab(self):
         self.add_project(Project())
+
+    def restore_recent(self) -> int:
+        """启动时恢复最近打开过的项目为标签,返回打开数量。"""
+        import json as _json
+        settings = QSettings("VNStudio", "VNStudio")
+        raw = str(settings.value("recent_projects", "[]"))
+        try:
+            paths = _json.loads(raw)
+        except Exception:
+            paths = []
+        opened = 0
+        for p in (paths if isinstance(paths, list) else []):
+            if p and os.path.exists(p):
+                try:
+                    self.add_project(load(p), p)
+                    opened += 1
+                except Exception:
+                    continue
+        return opened
 
     def open_project_tab(self):
         path, _ = QFileDialog.getOpenFileName(

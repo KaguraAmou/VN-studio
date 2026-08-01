@@ -443,6 +443,16 @@ def run_smoke_test() -> int:
     win._toggle_placeholder(True)
     assert "Ctrl+K" in win.editor.placeholderText(), "重新开启失败"
 
+    # 15.9 书写字体切换(视图 → 书写字体)
+    win._set_font_family("楷体")
+    assert win.font_family == "楷体", "字体未切换"
+    assert "楷体" in win.editor.styleSheet(), "字体未写入样式表"
+    assert win.font_family_actions["楷体"].isChecked(), "菜单勾选未同步"
+    assert str(win.settings.value("editor/font_family")) == "楷体", \
+        "字体未持久化"
+    win._set_font_family("Cascadia Mono")
+    assert win.font_family == "Cascadia Mono", "恢复默认字体失败"
+
     # 16. 多项目标签页
     mw = MultiProjectWindow()
     mw.show()
@@ -496,6 +506,27 @@ def run_smoke_test() -> int:
     mw.close()
     assert mw.tabs.count() == 0 or not mw.isVisible(), "容器关闭后仍有标签"
 
+    # 16.2 最近项目记忆:保存即记录,启动即恢复(不再默认示例)
+    from PySide6.QtCore import QSettings as _QS
+    st = _QS("VNStudio", "VNStudio")
+    st.setValue("recent_projects", "[]")
+    w1.filepath = os.path.join(tmpdir, "recent_test.json")
+    w1.save_project()
+    raw = str(st.value("recent_projects", "[]"))
+    assert "recent_test.json" in raw, "保存后未记录最近项目"
+    mw2 = MultiProjectWindow()
+    assert mw2.restore_recent() == 1, "最近项目恢复数量不符"
+    assert mw2.tabs.count() == 1, "恢复后标签数不符"
+    assert mw2.tabs.widget(0).filepath.endswith("recent_test.json"), \
+        "恢复的项目路径不符"
+    mw2.tabs.widget(0).dirty = False
+    mw2.close()
+    os.remove(os.path.join(tmpdir, "recent_test.json"))
+    st.setValue("recent_projects", "[]")
+    mw3 = MultiProjectWindow()
+    assert mw3.restore_recent() == 0, "清空记录后不应恢复"
+    mw3.close()
+
     print("SMOKE OK: 章节/对话/素材/树同步/字号/格式切换/卡片/背景/导出/保存/番茄钟/画布/多项目 全部通过")
     return 0
 
@@ -535,7 +566,9 @@ def _main() -> int:
             except Exception as e:
                 print(f"无法打开 {a}: {e}", file=sys.stderr)
     if opened == 0:
-        mw.add_project(demo_project())   # 首次运行:示例项目,可另存为
+        opened = mw.restore_recent()      # 恢复上次保存/打开过的项目
+    if opened == 0:
+        mw.add_project(demo_project())    # 仅首次运行(无任何历史)才显示示例
     mw.show()
     return app.exec()
 

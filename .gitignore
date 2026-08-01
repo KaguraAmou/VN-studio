@@ -20,3 +20,7 @@ Thumbs.db
 # 本地杂项(不入库)
 notion-vn-writing-template.md
 reasonix.toml
+
+# 本地项目数据与备份(用户工作数据不入库)
+*.bak
+vn_studio/*.json
