@@ -530,6 +530,18 @@ def run_smoke_test() -> int:
     ensure_projects_dir()
     assert os.path.isdir(DEFAULT_PROJECTS_DIR), "默认项目目录未创建"
 
+    # 15.15 对话插入交互:写完一句后光标在「」内,再插入新对话
+    # 必须换行另起且不截断上一句
+    win.editor.setPlainText("")
+    win._insert_dialogue("林晚")       # 插入后光标停在「」内
+    win._insert_dialogue("苏沐")       # 应换行插入,不截断
+    assert win.editor.toPlainText() == "林晚:「」\n苏沐:「」", \
+        f"对话插入截断: {win.editor.toPlainText()!r}"
+    # 空行直接插入不产生多余空行
+    win.editor.setPlainText("")
+    win._insert_dialogue("阿澈")
+    assert win.editor.toPlainText() == "阿澈:「」", "空行插入产生多余换行"
+
     # 16. 多项目标签页
     mw = MultiProjectWindow()
     mw.show()

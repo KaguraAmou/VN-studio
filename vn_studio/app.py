@@ -1639,7 +1639,11 @@ class MainWindow(QMainWindow):
         if not name:
             return
         cursor = self.editor.textCursor()
-        prefix = "" if cursor.atBlockStart() else "\n"
+        # 新对话总是从行尾另起:先跳到当前块末尾,保证上一句完整
+        # (写完一句后光标常停在「」内,直接换行会截断上一句)
+        cursor.movePosition(cursor.MoveOperation.EndOfBlock)
+        block_text = cursor.block().text()
+        prefix = "" if not block_text.strip() else "\n"
         cursor.insertText(
             prefix + dialogue_template(self.dialogue_style).format(name=name))
         # 光标移入引号内(无引号样式则留在冒号后)
