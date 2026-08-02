@@ -18,11 +18,11 @@ from PySide6.QtGui import (
     QColor, QContextMenuEvent, QImage, QPalette,
 )
 from PySide6.QtWidgets import (
-    QApplication, QInputDialog, QMessageBox, QToolBar, QToolButton,
+    QApplication, QInputDialog, QLabel, QMessageBox, QToolBar, QToolButton,
 )
 
 import theme
-from app import MainWindow, MultiProjectWindow, resource_path
+from app import MainWindow, MultiProjectWindow, make_card_widget, resource_path
 from storage import MATERIAL_LABELS, demo_project, load, save
 
 
@@ -541,6 +541,40 @@ def run_smoke_test() -> int:
     win.editor.setPlainText("")
     win._insert_dialogue("阿澈")
     assert win.editor.toPlainText() == "阿澈:「」", "空行插入产生多余换行"
+
+    # 15.16 分支选择肢:单行标记插入 + 提示语选中 + 卡片徽标
+    win.editor.setPlainText("")
+    win.insert_choice_template()
+    txt = win.editor.toPlainText()
+    assert "[choice:提示语]" == txt, f"模板插入错误: {txt!r}"
+    sel = win.editor.textCursor().selectedText()
+    assert sel == "提示语", f"提示语未选中: {sel!r}"
+    win.editor.setPlainText("序言\n[choice:你选择?]\n尾声")
+    ch_choice = win.project.chapters[0]
+    ch_choice.content = win.editor.toPlainText()
+    card = make_card_widget(ch_choice)
+    title_label = card.findChild(QLabel, "cardTitle")
+    assert title_label.text().startswith("⑂ "), "分支章节卡片无徽标"
+    card.deleteLater()
+    win.editor.setPlainText(ch_choice.content)
+
+    # 15.17 Ren'Py 选择肢导出:选项 = 子章节标题,按序 jump
+    branch = _demo()
+    ch2 = branch.chapters[1]           # 第一章·转学生
+    ch2.content = "[choice:你选择?]\n\n[bg:天台]"
+    branch.chapters[2].title = "去天台"          # 原子章节改名为选项
+    branch.new_chapter("留在教室", ch2.id)       # 第二个子章节 = 第二个选项
+    rpy3 = os.path.join(tmpdir, "vnstudio_choice.rpy")
+    write_export(rpy3, "rpy", branch.chapters, branch.chapters)
+    with open(rpy3, "r", encoding="utf-8") as f:
+        rpy3_text = f.read()
+    assert "menu:" in rpy3_text, "缺少 menu 块"
+    assert '"你选择?"' in rpy3_text, "菜单提示缺失"
+    assert '"去天台":' in rpy3_text and '"留在教室":' in rpy3_text, \
+        "选项未取子章节标题"
+    assert "jump ch3" in rpy3_text and "jump ch4" in rpy3_text, \
+        "选项未按子章节跳转"
+    os.remove(rpy3)
 
     # 16. 多项目标签页
     mw = MultiProjectWindow()

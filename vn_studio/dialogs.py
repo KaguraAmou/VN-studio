@@ -387,12 +387,32 @@ def write_export(path: str, fmt: str, chapters, chapters_all) -> str:
             # 保留中英文/数字/下划线,其余替换为下划线(Ren'Py 语法安全)
             return re.sub(r"[^\w\u4e00-\u9fff]", "_", s)
 
+        # 章节 id -> label 编号(导出范围内按序遍历)
+        label_map = {ch.id: f"ch{i}" for i, ch in enumerate(chapters, 1)}
+
         for idx, ch in enumerate(chapters, 1):
             out.append(f"label ch{idx}:")
             out.append(f"    # {ch.title}")
             for raw in ch.content.split("\n"):
                 line = raw.strip()
                 if not line:
+                    continue
+                # 分支选择肢:[choice] 或 [choice:提示语] —— 选项 = 子章节标题
+                if line.startswith("[choice"):
+                    caption = ""
+                    if line.startswith("[choice:"):
+                        caption = line[len("[choice:"):].rstrip("]").strip()
+                    children = [c for c in chapters if c.parent == ch.id]
+                    out.append("    menu:")
+                    if caption:
+                        out.append(f'        "{caption}"')
+                    for c in children:
+                        out.append(f'        "{c.title}":')
+                        out.append(
+                            f"            jump {label_map[c.id]}")
+                    if not children:
+                        out.append('        "(无分支)":')
+                        out.append("            pass")
                     continue
                 m = re.match(r"^\[(bg|bgm|sfx):(.+?)\]$", line)
                 if m:

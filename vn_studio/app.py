@@ -254,14 +254,18 @@ FONT_FAMILIES = [
 ]
 
 def make_card_widget(ch, parent=None) -> QFrame:
-    """构建一张章节卡片:标题 / 摘要 / 字数。"""
+    """构建一张章节卡片:标题 / 摘要 / 字数。含选择肢的章节加 ⑂ 徽标。"""
     card = QFrame(parent)
     card.setObjectName("card")
     lay = QVBoxLayout(card)
     lay.setContentsMargins(10, 8, 10, 8)
     lay.setSpacing(4)
-    t = QLabel(ch.title, card)
+    has_choice = "[choice" in ch.content
+    t = QLabel(("⑂ " if has_choice else "") + ch.title, card)
     t.setObjectName("cardTitle")
+    if has_choice:
+        card.setToolTip("含分支选择肢")
+        t.setToolTip("含分支选择肢")
     s = QLabel(ch.summary or "(无摘要)", card)
     s.setObjectName("cardSummary")
     s.setWordWrap(True)
@@ -748,6 +752,8 @@ class MainWindow(QMainWindow):
 
         self.act_dialogue = self._act("角色面板", "Ctrl+K",
                                       self.pick_character)
+        self.act_choice = self._act("分支选择肢", "Ctrl+Alt+C",
+                                    self.insert_choice_template)
         self.act_bg = self._act("插入背景…", "Ctrl+B",
                                 lambda: self.pick_material("bg"))
         self.act_bgm = self._act("插入音乐…", "Ctrl+M",
@@ -896,6 +902,8 @@ class MainWindow(QMainWindow):
         m_ins = self.menuBar().addMenu("插入")
         m_ins.addActions([self.act_dialogue, self.act_bg, self.act_bgm,
                           self.act_sfx])
+        m_ins.addSeparator()
+        m_ins.addAction(self.act_choice)
         m_ins.addSeparator()
         m_style = m_ins.addMenu("对话格式")
         m_style.addActions(list(self.style_actions.values()))
@@ -1650,6 +1658,25 @@ class MainWindow(QMainWindow):
         if self.dialogue_style != "plain":
             cursor.movePosition(
                 cursor.MoveOperation.Left, cursor.MoveMode.MoveAnchor, 1)
+        self.editor.setTextCursor(cursor)
+        self.editor.setFocus()
+
+    def insert_choice_template(self):
+        """插入分支选择肢标记 [choice:提示语],选中提示语方便直接修改。
+
+        选项文本 = 该章节的子章节标题(子章节驱动,无需手写选项)。
+        """
+        cursor = self.editor.textCursor()
+        cursor.movePosition(cursor.MoveOperation.EndOfBlock)
+        block_text = cursor.block().text()
+        prefix = "" if not block_text.strip() else "\n"
+        template = "[choice:提示语]"
+        cursor.insertText(prefix + template)
+        # 选中「提示语」三个字,直接打字替换(想无提示则删掉即可)
+        cursor.movePosition(
+            cursor.MoveOperation.Left, cursor.MoveMode.MoveAnchor, 1)
+        cursor.movePosition(
+            cursor.MoveOperation.Left, cursor.MoveMode.KeepAnchor, 3)
         self.editor.setTextCursor(cursor)
         self.editor.setFocus()
 
