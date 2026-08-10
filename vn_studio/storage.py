@@ -54,7 +54,25 @@ class Project:
     characters: list[str] = field(default_factory=list)
     materials: dict = field(default_factory=lambda: {k: [] for k in MATERIAL_KINDS})
     material_files: dict = field(default_factory=dict)  # {kind: {name: 文件路径}}
+    links: list[dict] = field(default_factory=list)  # 画布自由连线[{id,from,to,kind}]
     chapters: list[Chapter] = field(default_factory=list)
+
+    # ---------- 画布自由连线(多对多,任意章节间) ----------
+    def add_link(self, from_id: str, to_id: str, kind: str = "flow") -> bool:
+        """新增自由连线;同向重复返回 False。"""
+        if from_id == to_id:
+            return False
+        for lk in self.links:
+            if lk["from"] == from_id and lk["to"] == to_id:
+                return False
+        self.links.append({"id": uuid.uuid4().hex, "from": from_id,
+                           "to": to_id, "kind": kind})
+        return True
+
+    def remove_link(self, link_id: str) -> bool:
+        before = len(self.links)
+        self.links = [lk for lk in self.links if lk["id"] != link_id]
+        return len(self.links) != before
 
     # ---------- 章节 ----------
     def chapter_by_id(self, cid: str) -> Chapter | None:
@@ -87,6 +105,8 @@ class Project:
 
         collect(cid)
         self.chapters = [c for c in self.chapters if c.id not in dead]
+        self.links = [lk for lk in self.links
+                      if lk["from"] not in dead and lk["to"] not in dead]
         return list(dead)
 
     # ---------- 角色 ----------
@@ -138,6 +158,7 @@ class Project:
             "characters": self.characters,
             "materials": {k: self.materials.get(k, []) for k in MATERIAL_KINDS},
             "material_files": self.material_files,
+            "links": self.links,
             "chapters": [c.to_dict() for c in self.chapters],
         }
 
@@ -149,6 +170,7 @@ class Project:
         p.materials = {k: list(mats.get(k, [])) for k in MATERIAL_KINDS}
         mf = d.get("material_files", {})
         p.material_files = {k: dict(v) for k, v in mf.items()}
+        p.links = list(d.get("links", []))
         p.chapters = [Chapter.from_dict(c) for c in d.get("chapters", [])]
         return p
 

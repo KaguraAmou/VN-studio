@@ -5,18 +5,20 @@ import os
 import sys
 from datetime import datetime
 
-from PySide6.QtCore import QPointF, QSize, Qt, QSettings, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QSize, Qt, QSettings, QTimer, Signal
 from PySide6.QtGui import (
-    QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QKeySequence,
-    QPainter, QPainterPath, QPalette, QPen,
+    QAction, QActionGroup, QBrush, QColor, QCursor, QFont, QIcon,
+    QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPalette,
+    QPen,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDockWidget,
-    QFileDialog, QFrame, QGraphicsItem, QGraphicsPathItem, QGraphicsProxyWidget,
-    QGraphicsScene, QGraphicsView, QHBoxLayout, QInputDialog, QLabel,
-    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QPlainTextEdit, QPushButton, QTabWidget, QToolBar, QToolButton,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QFileDialog, QFrame, QGraphicsEllipseItem, QGraphicsItem,
+    QGraphicsPathItem, QGraphicsProxyWidget, QGraphicsScene, QGraphicsView,
+    QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QTabWidget, QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 import theme
@@ -330,8 +332,85 @@ class MoveableCard(QGraphicsProxyWidget):
         return super().itemChange(change, value)
 
 
+def _port_scene_pos(node) -> QPointF:
+    """节点右侧端口在场景坐标系中的位置。"""
+    return node.pos() + QPointF(node.boundingRect().width(),
+                                node.boundingRect().height() / 2)
+
+
+def _link_path(p1: QPointF, p2: QPointF) -> QPainterPath:
+    """ComfyUI 式连线:两端水平切线三次贝塞尔,目标在左侧时自动反向。"""
+    path = QPainterPath(p1)
+    dx = abs(p2.x() - p1.x())
+    d = max(dx * 0.5, 60.0)
+    sign = 1.0 if p2.x() >= p1.x() else -1.0
+    path.cubicTo(p1.x() + sign * d, p1.y(),
+                 p2.x() - sign * d, p2.y(),
+                 p2.x(), p2.y())
+    return path
+
+
+class LinkItem(QGraphicsPathItem):
+    """自由连线:贝塞尔曲线;加宽命中区域便于点击;悬停加粗;
+    右键菜单删除;Delete 键删除选中连线。"""
+
+    def __init__(self, lid=None):
+        super().__init__()
+        self.setPen(QPen(QColor("#d98e2b"), 2, Qt.PenStyle.DashLine))
+        self.setZValue(-2)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+        self.setAcceptHoverEvents(True)
+        if lid is not None:
+            self.setData(0, lid)
+
+    def shape(self):
+        """命中区域加宽到 16px(视觉仍是细线),方便点击选中/删除。"""
+        stroker = QPainterPathStroker()
+        stroker.setWidth(16)
+        return stroker.createStroke(self.path())
+
+    def hoverEnterEvent(self, event):
+        self.setPen(QPen(QColor("#f0a850"), 3, Qt.PenStyle.DashLine))
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event):
+        self.setPen(QPen(QColor("#d98e2b"), 2, Qt.PenStyle.DashLine))
+        super().hoverLeaveEvent(event)
+
+
+class PortItem(QGraphicsEllipseItem):
+    """节点右侧的连接端口:左键按住拖动,拉出自由连线(Blender/ComfyUI 式)。"""
+
+    def __init__(self, mindmap, node: "MoveableCard"):
+        super().__init__(-7, -7, 14, 14)
+        self.mindmap = mindmap
+        self.node = node
+        self.setBrush(QBrush(QColor("#d98e2b")))
+        self.setPen(QPen(QColor("#1b1d21"), 1.5))
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setZValue(5)
+        # 固定在节点右侧中点,随节点移动
+        self.setPos(node.boundingRect().width(),
+                    node.boundingRect().height() / 2)
+        self.setParentItem(node)
+
+    def mousePressEvent(self, event):
+        self.mindmap.begin_link_drag(self.node, event.scenePos(),
+                                     self.scenePos())
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        self.mindmap.update_link_drag(event.scenePos())
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self.mindmap.end_link_drag(event.scenePos())
+        event.accept()
+
+
 class MindMapView(QGraphicsView):
-    """画布视图:滚轮缩放,右键弹出卡片菜单。"""
+    """画布视图:滚轮缩放,右键弹出卡片菜单,
+    鼠标中键拖动画布平移;连线通过节点右侧端口拖出。"""
 
     def __init__(self, mindmap, parent=None):
         super().__init__(parent)
@@ -340,6 +419,10 @@ class MindMapView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(
             QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self._panning = False
+        self._pan_start = QPoint(0, 0)
+        self._pan_hbar = 0
+        self._pan_vbar = 0
 
     def wheelEvent(self, event):
         factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
@@ -348,14 +431,57 @@ class MindMapView(QGraphicsView):
 
     def contextMenuEvent(self, event):
         item = self.itemAt(event.pos())
+        # 优先处理连线:右键 → 删除此连线 / 删除全部
+        link = None
         proxy = None
         while item is not None:
+            if isinstance(item, LinkItem) and item.data(0):
+                link = item
+                break
             if isinstance(item, QGraphicsProxyWidget):
                 proxy = item
                 break
             item = item.parentItem()
-        self.mindmap.on_context_menu(proxy.cid if proxy else None)
+        if link is not None:
+            self.mindmap.on_link_context_menu(link.data(0))
+        else:
+            self.mindmap.on_context_menu(proxy.cid if proxy else None)
         event.accept()
+
+    # -- 中键拖动画布平移 --------------------------------------------
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._panning = True
+            self._pan_start = event.position().toPoint()
+            self._pan_hbar = self.horizontalScrollBar().value()
+            self._pan_vbar = self.verticalScrollBar().value()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._panning:
+            d = event.position().toPoint() - self._pan_start
+            self.horizontalScrollBar().setValue(self._pan_hbar - d.x())
+            self.verticalScrollBar().setValue(self._pan_vbar - d.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton and self._panning:
+            self._panning = False
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Delete:
+            self.mindmap.delete_selected_links()
+            return
+        super().keyPressEvent(event)
 
 
 class MindMapWidget(QWidget):
@@ -374,6 +500,10 @@ class MindMapWidget(QWidget):
         self.scene = QGraphicsScene(self)
         self.nodes: dict[str, MoveableCard] = {}
         self.edges: list[tuple[str, str, QGraphicsPathItem]] = []
+        self.link_items: dict[str, QGraphicsPathItem] = {}
+        self._link_drag_from: MoveableCard | None = None
+        self._link_temp: QGraphicsPathItem | None = None
+        self._link_drag_start = QPointF(0, 0)
         self.view = MindMapView(self, self)
         self.view.setScene(self.scene)
         lay = QVBoxLayout(self)
@@ -385,6 +515,7 @@ class MindMapWidget(QWidget):
         self.scene.clear()
         self.nodes = {}
         self.edges = []
+        self.link_items = {}
         chapters = self.main.project.chapters
         saved = self._load_positions()
         auto = self._auto_layout(chapters)
@@ -399,6 +530,10 @@ class MindMapWidget(QWidget):
             elif cid in auto:
                 proxy.setPos(QPointF(auto[cid][0], auto[cid][1]))
         self._draw_edges(chapters)
+        self._draw_links()
+        # 每个节点右侧加连接端口(Blender/ComfyUI 式连线入口)
+        for proxy in self.nodes.values():
+            PortItem(self, proxy)
         self.scene.setSceneRect(
             self.scene.itemsBoundingRect().adjusted(-60, -60, 60, 60))
 
@@ -464,7 +599,80 @@ class MindMapWidget(QWidget):
 
     def on_node_moved(self):
         self._update_edges()
+        self._update_links()
         self.save_positions()
+
+    # -- 自由连线(多对多) -------------------------------------------
+    def _draw_links(self):
+        self.link_items = {}
+        for lk in self.main.project.links:
+            if lk["from"] in self.nodes and lk["to"] in self.nodes:
+                item = LinkItem(lk["id"])
+                self.scene.addItem(item)
+                self.link_items[lk["id"]] = item
+        self._update_links()
+
+    def _update_links(self):
+        for lid, item in self.link_items.items():
+            lk = next((x for x in self.main.project.links
+                       if x["id"] == lid), None)
+            if not lk:
+                continue
+            pn = self.nodes.get(lk["from"])
+            cn = self.nodes.get(lk["to"])
+            if not pn or not cn:
+                continue
+            # 起点/终点固定在两端节点的端口(右侧中点),贝塞尔曲线
+            item.setPath(_link_path(_port_scene_pos(pn),
+                                    _port_scene_pos(cn)))
+
+    def _node_of(self, item):
+        while item is not None:
+            if isinstance(item, QGraphicsProxyWidget) \
+                    and hasattr(item, "cid"):
+                return item
+            item = item.parentItem()
+        return None
+
+    def begin_link_drag(self, node, scene_pos, start_pos=None):
+        self._link_drag_from = node
+        self._link_drag_start = (start_pos if start_pos is not None
+                                 else _port_scene_pos(node))
+        self._link_temp = QGraphicsPathItem()
+        self._link_temp.setPen(QPen(QColor("#e0a040"), 2,
+                                    Qt.PenStyle.DashLine))
+        self._link_temp.setZValue(-2)
+        self.scene.addItem(self._link_temp)
+        self.update_link_drag(scene_pos)
+
+    def update_link_drag(self, scene_pos):
+        if self._link_temp is None:
+            return
+        self._link_temp.setPath(_link_path(self._link_drag_start, scene_pos))
+
+    def end_link_drag(self, scene_pos):
+        target = self._node_of(
+            self.scene.itemAt(scene_pos, self.view.transform()))
+        from_node = self._link_drag_from
+        if self._link_temp is not None:
+            self.scene.removeItem(self._link_temp)
+            self._link_temp = None
+        self._link_drag_from = None
+        if (target is not None and from_node is not None
+                and target is not from_node):
+            if self.main.project.add_link(from_node.cid, target.cid):
+                self.main.dirty = True
+                self.rebuild()
+
+    def delete_selected_links(self):
+        removed = False
+        for item in list(self.scene.selectedItems()):
+            lid = item.data(0)
+            if lid and self.main.project.remove_link(lid):
+                removed = True
+        if removed:
+            self.main.dirty = True
+            self.rebuild()
 
     # -- 交互 ----------------------------------------------------------
     def on_node_clicked(self, cid):
@@ -472,6 +680,30 @@ class MindMapWidget(QWidget):
 
     def on_context_menu(self, cid):
         self.main._open_card_menu(cid)
+
+    def on_link_context_menu(self, lid):
+        menu = QMenu(self.view)
+        a = menu.addAction("删除此连线")
+        a.triggered.connect(lambda: self._delete_link(lid))
+        a = menu.addAction("删除全部自由连线…")
+        a.triggered.connect(lambda: self._delete_all_links())
+        menu.exec(QCursor.pos())
+
+    def _delete_link(self, lid):
+        if self.main.project.remove_link(lid):
+            self.main.dirty = True
+            self.rebuild()
+
+    def _delete_all_links(self):
+        if not self.main.project.links:
+            return
+        ret = QMessageBox.question(
+            self.main, "删除全部连线",
+            f"确定删除全部 {len(self.main.project.links)} 条自由连线吗?")
+        if ret == QMessageBox.StandardButton.Yes:
+            self.main.project.links.clear()
+            self.main.dirty = True
+            self.rebuild()
 
     def select_node(self, cid):
         self.scene.clearSelection()
@@ -1251,6 +1483,8 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
             a = menu.addAction("导出本章节及子章节…")
             a.triggered.connect(lambda: self.export_doc(cid))
+            a = menu.addAction("自由连线到此章节…")
+            a.triggered.connect(lambda: self._add_free_link(cid))
             a = menu.addAction("复制标题")
             a.triggered.connect(lambda: self.copy_title(cid))
         menu.exec(QCursor.pos())
@@ -1387,6 +1621,21 @@ class MainWindow(QMainWindow):
         if ch is None:
             return
         QApplication.clipboard().setText(ch.title)
+
+    def _add_free_link(self, cid):
+        """菜单辅助:选择目标章节建立自由连线(也可在画布 Ctrl+拖拽)。"""
+        others = [c.title for c in self.project.chapters if c.id != cid]
+        if not others:
+            QMessageBox.information(self, "自由连线", "没有可连接的其他章节")
+            return
+        dlg = QuickPickDialog(self, "自由连线目标章节", others,
+                              allow_new=False)
+        if dlg.exec() and dlg.selected():
+            target = next((c for c in self.project.chapters
+                           if c.title == dlg.selected()), None)
+            if target and self.project.add_link(cid, target.id):
+                self.dirty = True
+                self.mindmap.rebuild()
 
     def locate_in_cards(self, cid):
         if not self._card_view_on:

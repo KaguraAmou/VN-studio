@@ -22,7 +22,9 @@ from PySide6.QtWidgets import (
 )
 
 import theme
-from app import MainWindow, MultiProjectWindow, make_card_widget, resource_path
+from app import (
+    MainWindow, MultiProjectWindow, PortItem, make_card_widget, resource_path,
+)
 from storage import MATERIAL_LABELS, demo_project, load, save
 
 
@@ -575,6 +577,122 @@ def run_smoke_test() -> int:
     assert "jump ch3" in rpy3_text and "jump ch4" in rpy3_text, \
         "选项未按子章节跳转"
     os.remove(rpy3)
+
+    # 15.18 画布自由连线(多对多,分支汇聚)
+    mm = win.mindmap
+    win.dock_tabs.setCurrentIndex(2)
+    chs = win.project.chapters
+    src, dst = chs[0].id, chs[1].id
+    assert win.project.add_link(src, dst), "自由连线创建失败"
+    assert not win.project.add_link(src, dst), "重复连线未拦截"
+    assert win.project.add_link(chs[2].id, dst), "多对一汇聚连线失败"
+    win._refresh_cards()      # 无副作用
+    mm.rebuild()
+    assert len(mm.link_items) == 2, "自由连线绘制数量不符"
+    # 绘制后连线:贝塞尔曲线,端点固定在节点端口
+    from app import LinkItem
+    for lid, item in mm.link_items.items():
+        lk = next(x for x in win.project.links if x["id"] == lid)
+        pn = mm.nodes[lk["from"]]
+        assert item.path().elementCount() >= 3, "连线路径不完整(非贝塞尔)"
+        assert isinstance(item, LinkItem), "连线类型错误"
+        e0 = item.path().elementAt(0)
+        exp = pn.pos() + QPointF(pn.boundingRect().width(),
+                                 pn.boundingRect().height() / 2)
+        assert abs(e0.x - exp.x()) < 1e-6 and abs(e0.y - exp.y()) < 1e-6, \
+            "连线起点未从端口出发"
+        # 命中区域加宽(细线也可点击选中/删除)
+        assert item.shape().boundingRect().width() > \
+            item.path().boundingRect().width(), "命中区域未加宽"
+    # Delete 删除选中连线
+    for item in mm.link_items.values():
+        item.setSelected(True)
+    mm.delete_selected_links()
+    assert len(win.project.links) == 0, "删除连线失败"
+    # 序列化往返
+    win.project.add_link(src, dst)
+    round2 = os.path.join(tmpdir, "link_round.json")
+    save(win.project, round2)
+    p3 = load(round2)
+    assert len(p3.links) == 1 and p3.links[0]["from"] == src, "连线往返丢失"
+    os.remove(round2)
+    # 删除章节时清理相关连线
+    win.project.add_link(chs[2].id, dst)
+    dead = win.project.remove_chapter(chs[2].id)
+    assert all(lk["from"] not in dead and lk["to"] not in dead
+               for lk in win.project.links), "删除章节未清理连线"
+    # 拖拽连线模拟:端口按下 → 拖动 → 松开(Blender/ComfyUI 式)
+    win.project.add_link(chs[0].id, chs[1].id)
+    mm.rebuild()
+    n_src = mm.nodes[chs[0].id]
+    n_dst = mm.nodes[chs[1].id]
+    # 每个节点右侧都有连接端口
+    ports = [it for it in n_src.childItems() if isinstance(it, PortItem)]
+    assert ports, "节点缺少连接端口"
+    port = ports[0]
+    assert port.scenePos().x() > n_src.scenePos().x(), "端口未在节点右侧"
+    # 端口事件模拟:press → move → release
+    dst_scene = n_dst.scenePos() + QPointF(5, 5)
+    from PySide6.QtWidgets import QGraphicsSceneMouseEvent as _GME
+    from PySide6.QtCore import QEvent as _QEvent
+    ev_p = _GME(_QEvent.Type.GraphicsSceneMousePress)
+    ev_p.setScenePos(port.scenePos())
+    ev_p.setButton(Qt.MouseButton.LeftButton)
+    ev_p.setButtons(Qt.MouseButton.LeftButton)
+    port.mousePressEvent(ev_p)
+    assert mm._link_drag_from is n_src, "端口按下未开始连线"
+    assert mm._link_drag_start == port.scenePos(), "拖线起点未从端口出发"
+    ev_m = _GME(_QEvent.Type.GraphicsSceneMouseMove)
+    ev_m.setScenePos(dst_scene)
+    ev_m.setButtons(Qt.MouseButton.LeftButton)
+    port.mouseMoveEvent(ev_m)
+    assert mm._link_temp is not None, "拖线未创建"
+    ev_r = _GME(_QEvent.Type.GraphicsSceneMouseRelease)
+    ev_r.setScenePos(dst_scene)
+    ev_r.setButton(Qt.MouseButton.LeftButton)
+    port.mouseReleaseEvent(ev_r)
+    assert mm._link_drag_from is None, "拖拽状态未清理"
+    assert any(lk["from"] == chs[0].id and lk["to"] == chs[1].id
+               for lk in win.project.links), "端口连线未建立"
+    # 中键拖动画布平移
+    view = mm.view
+    from PySide6.QtGui import QMouseEvent as _QME
+    ev_pan = _QME(_QME.Type.MouseButtonPress, QPointF(100, 100),
+                  Qt.MouseButton.MiddleButton, Qt.MouseButton.MiddleButton,
+                  Qt.KeyboardModifier.NoModifier)
+    view.mousePressEvent(ev_pan)
+    assert view._panning, "中键按下未进入平移"
+    ev_move = _QME(_QME.Type.MouseMove, QPointF(150, 130),
+                   Qt.MouseButton.NoButton, Qt.MouseButton.MiddleButton,
+                   Qt.KeyboardModifier.NoModifier)
+    h0 = view.horizontalScrollBar().value()
+    v0 = view.verticalScrollBar().value()
+    view.mouseMoveEvent(ev_move)
+    assert view.horizontalScrollBar().value() != h0 or \
+        view.verticalScrollBar().value() != v0, "中键拖动未平移画布"
+    ev_rel = _QME(_QME.Type.MouseButtonRelease, QPointF(150, 130),
+                  Qt.MouseButton.MiddleButton, Qt.MouseButton.NoButton,
+                  Qt.KeyboardModifier.NoModifier)
+    view.mouseReleaseEvent(ev_rel)
+    assert not view._panning, "中键释放未结束平移"
+    # 右键菜单删除连线(直接测删除路径;菜单 exec 在离屏环境会真实阻塞,
+    # 无法自动化,菜单构建逻辑由人工验证)
+    win.project.add_link(chs[0].id, chs[1].id)
+    mm.rebuild()
+    lid0 = win.project.links[0]["id"]
+    mm._delete_link(lid0)
+    assert len(win.project.links) == 0, "右键删除单条连线失败"
+    # 删除全部连线
+    win.project.add_link(chs[0].id, chs[1].id)
+    win.project.add_link(chs[0].id, chs[3].id)
+    assert len(win.project.links) == 2
+    mm.rebuild()
+    with patch("PySide6.QtWidgets.QMessageBox.question",
+               return_value=QMessageBox.StandardButton.Yes):
+        mm._delete_all_links()
+    assert len(win.project.links) == 0, "删除全部连线失败"
+    # 清理连线
+    win._refresh_cards()
 
     # 16. 多项目标签页
     mw = MultiProjectWindow()
