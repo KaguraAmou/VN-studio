@@ -57,11 +57,11 @@ def run_smoke_test() -> int:
     assert "苏沐:「」" in text, f"角色对话插入失败: {text!r}"
 
     # 3. 素材插入
-    win._insert_material("bg", "雨夜天台")
-    win._insert_material("bgm", "rainy_day")
+    win._insert_material("bg", "神社参道")
+    win._insert_material("bgm", "ame_no_yoru")
     text = win.editor.toPlainText()
-    assert "[bg:雨夜天台]" in text, "背景插入失败"
-    assert "[bgm:rainy_day]" in text, "音乐插入失败"
+    assert "[bg:神社参道]" in text, "背景插入失败"
+    assert "[bgm:ame_no_yoru]" in text, "音乐插入失败"
 
     # 4. 新章节 + 树同步
     before = len(win.project.chapters)
@@ -196,9 +196,9 @@ def run_smoke_test() -> int:
     with patch("PySide6.QtWidgets.QInputDialog.getText",
                return_value=("新素材名", True)), \
          patch("PySide6.QtWidgets.QMessageBox.exec", return_value=OK):
-        win._rename_material("bgm", "rainy_day")
+        win._rename_material("bgm", "ame_no_yoru")
     assert "新素材名" in win.project.materials["bgm"], "重命名未入库"
-    assert "rainy_day" not in win.project.materials["bgm"], "旧名未移除"
+    assert "ame_no_yoru" not in win.project.materials["bgm"], "旧名未移除"
 
     # 10.6 同步替换正文引用(直接测核心)
     win.project.chapters[0].content = "开场 [bg:雨夜天台]\n[bgm:新素材名] 结尾"
@@ -381,9 +381,9 @@ def run_smoke_test() -> int:
     editor_text_before = win.editor.toPlainText()
     rl.itemDoubleClicked.emit(rl.item(0))
     assert win.editor.toPlainText() != editor_text_before, "双击未插入对话"
-    assert win.editor.toPlainText().endswith("林晚:「」") or \
-        win.editor.toPlainText().endswith("林晚:「」\n") or \
-        "林晚:「」" in win.editor.toPlainText(), "双击插入内容错误"
+    assert win.editor.toPlainText().endswith("藤原千夏:「」") or \
+        win.editor.toPlainText().endswith("藤原千夏:「」\n") or \
+        "藤原千夏:「」" in win.editor.toPlainText(), "双击插入内容错误"
     # 15.2 「+ 新增角色」
     with patch("PySide6.QtWidgets.QInputDialog.getText",
                return_value=("新角色甲", True)):
@@ -477,10 +477,10 @@ def run_smoke_test() -> int:
     with open(rpy_path, "r", encoding="utf-8") as f:
         rpy = f.read()
     assert "label ch1:" in rpy, "缺少 label"
-    assert "scene 雨夜天台" in rpy, "背景未转换"
-    assert 'play music "rainy_day"' in rpy, "音乐未转换"
-    assert 'define c1 = Character("林晚")' in rpy, "角色 define 未生成"
-    assert 'c1 "徽章' in rpy, "对话未转换为角色变量"
+    assert "scene 神社参道" in rpy, "背景未转换"
+    assert 'play music "ame_no_yoru"' in rpy, "音乐未转换"
+    assert 'define c1 = Character("藤原千夏")' in rpy, "角色 define 未生成"
+    assert 'c1 "……你' in rpy, "对话未转换为角色变量"
     assert 'narrator "' in rpy, "旁白未转换"
     os.remove(rpy_path)
     print(f"    Ren'Py 导出 OK ({msg})")
@@ -502,30 +502,30 @@ def run_smoke_test() -> int:
 
     # 15.13 素材文件关联
     p = win.project
-    p.set_material_file("bg", "雨夜天台", r"C:\fake\天台.png")
-    assert p.material_file("bg", "雨夜天台") == r"C:\fake\天台.png", "关联未保存"
+    p.set_material_file("bg", "神社参道", r"C:\fake\参道.png")
+    assert p.material_file("bg", "神社参道") == r"C:\fake\参道.png", "关联未保存"
     win._refresh_material_lists()
     bg_lst = win.mat_lists["bg"]
     item0 = bg_lst.item(0)
-    assert item0.data(Qt.ItemDataRole.UserRole) == "雨夜天台", "列表原名丢失"
+    assert item0.data(Qt.ItemDataRole.UserRole) == "神社参道", "列表原名丢失"
     assert "📎" in item0.text(), "关联标记未显示"
     assert "fake" in item0.toolTip(), "路径提示未显示"
     # 移除关联
-    win._unlink_material_file("bg", "雨夜天台")
-    assert p.material_file("bg", "雨夜天台") == "", "移除关联失败"
+    win._unlink_material_file("bg", "神社参道")
+    assert p.material_file("bg", "神社参道") == "", "移除关联失败"
     # 序列化往返保留关联
-    p.set_material_file("bg", "教室", r"C:\fake\教室.png")
+    p.set_material_file("bg", "旧校舍教室", r"C:\fake\教室.png")
     round_json = os.path.join(tmpdir, "mf_round.json")
     save(p, round_json)
     p2 = load(round_json)
-    assert p2.material_file("bg", "教室") == r"C:\fake\教室.png", "关联往返丢失"
+    assert p2.material_file("bg", "旧校舍教室") == r"C:\fake\教室.png", "关联往返丢失"
     os.remove(round_json)
-    p2.set_material_file("bg", "教室", "")
+    p2.set_material_file("bg", "旧校舍教室", "")
     # 删除素材连带移除关联
-    p.set_material_file("bg", "社团活动室", r"C:\fake\club.png")
-    p.remove_material("bg", "社团活动室")
-    assert p.material_file("bg", "社团活动室") == "", "删除素材未移除关联"
-    p.add_material("bg", "社团活动室")
+    p.set_material_file("bg", "校舍屋顶", r"C:\fake\roof.png")
+    p.remove_material("bg", "校舍屋顶")
+    assert p.material_file("bg", "校舍屋顶") == "", "删除素材未移除关联"
+    p.add_material("bg", "校舍屋顶")
 
     # 15.14 默认项目目录
     from app import DEFAULT_PROJECTS_DIR, ensure_projects_dir

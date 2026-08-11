@@ -27,9 +27,12 @@ QMenu {
     background: #26282d;
     color: #d6d8dc;
     border: 1px solid #3a3d42;
+    border-radius: 8px;
+    padding: 5px;
 }
 QMenu::item:selected {
     background: #37415e;
+    border-radius: 6px;
 }
 QToolBar {
     background: #232529;
@@ -40,11 +43,12 @@ QToolBar {
 QToolButton {
     background: transparent;
     color: #d6d8dc;
-    border-radius: 5px;
-    padding: 5px 10px;
+    border-radius: 7px;
+    padding: 4px 10px;
 }
 QToolButton:hover {
     background: #2f3339;
+    border-radius: 7px;
 }
 QToolButton:pressed {
     background: #37415e;
@@ -81,8 +85,8 @@ QTreeWidget, QListWidget {
     padding: 4px;
 }
 QTreeWidget::item, QListWidget::item {
-    padding: 5px 6px;
-    border-radius: 4px;
+    padding: 5px 8px;
+    border-radius: 6px;
 }
 QTreeWidget::item:hover, QListWidget::item:hover {
     background: #2a2d33;
@@ -105,8 +109,8 @@ QLineEdit, QComboBox, QSpinBox {
     background: #26282d;
     color: #d6d8dc;
     border: 1px solid #3a3d42;
-    border-radius: 5px;
-    padding: 5px 8px;
+    border-radius: 7px;
+    padding: 5px 10px;
     selection-background-color: #37415e;
 }
 QLineEdit:focus, QComboBox:focus {
@@ -117,8 +121,8 @@ QPushButton {
     background: #2b2d31;
     color: #d6d8dc;
     border: 1px solid #3a3d42;
-    border-radius: 5px;
-    padding: 5px 14px;
+    border-radius: 7px;
+    padding: 5px 16px;
 }
 QPushButton:hover {
     background: #33363c;
@@ -149,13 +153,16 @@ QStatusBar {
     color: #8b9199;
     border-top: 1px solid #31343a;
 }
+QStatusBar::item {
+    border: none;
+}
 QStatusBar QLabel {
     color: #8b9199;
 }
 
 QScrollBar:vertical {
     background: transparent;
-    width: 10px;
+    width: 8px;
     margin: 0;
 }
 QScrollBar::handle:vertical {
@@ -171,7 +178,7 @@ QScrollBar::add-line, QScrollBar::sub-line {
 }
 QScrollBar:horizontal {
     background: transparent;
-    height: 10px;
+    height: 8px;
 }
 QScrollBar::handle:horizontal {
     background: #3a3d42;
@@ -185,6 +192,7 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
 QTabWidget::pane {
     border: 1px solid #31343a;
     background: #202226;
+    border-radius: 8px;
 }
 QTabBar::tab {
     background: #26282d;
@@ -214,7 +222,7 @@ QLabel#title {
 QFrame#card {
     background: #26282d;
     border: 1px solid #3a3d42;
-    border-radius: 8px;
+    border-radius: 10px;
 }
 QFrame#card:hover {
     border-color: #7aa2f7;

@@ -20,6 +20,11 @@ Thumbs.db
 # 本地杂项(不入库)
 notion-vn-writing-template.md
 reasonix.toml
+.reasonix/
+
+# 本地工作目录(不入库)
+人员对比输出/
+集中活动场地审核/
 
 # 本地项目数据与备份(用户工作数据不入库)
 *.bak

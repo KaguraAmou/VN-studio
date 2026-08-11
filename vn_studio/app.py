@@ -12,13 +12,14 @@ from PySide6.QtGui import (
     QPen,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDockWidget,
-    QFileDialog, QFrame, QGraphicsEllipseItem, QGraphicsItem,
-    QGraphicsPathItem, QGraphicsProxyWidget, QGraphicsScene, QGraphicsView,
-    QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem,
-    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QTabWidget, QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QDockWidget, QFileDialog, QFrame,
+    QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem,
+    QGraphicsProxyWidget, QGraphicsScene, QGraphicsView, QHBoxLayout,
+    QInputDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QTextBrowser,
+    QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QWidget,
 )
 
 import theme
@@ -1171,11 +1172,9 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.addToolBar(tb)
+        # 现代化精简:只保留核心文件操作与常用设置,
+        # 其余(插入角色/素材、章节操作)由菜单、快捷键、侧边面板承担
         tb.addActions([self.act_new, self.act_open, self.act_save])
-        tb.addSeparator()
-        tb.addActions([self.act_dialogue, self.act_bg, self.act_bgm])
-        tb.addSeparator()
-        tb.addActions([self.act_new_ch, self.act_rename, self.act_delete])
         tb.addSeparator()
         tb.addAction(self.act_export)
         tb.addSeparator()
@@ -2250,45 +2249,105 @@ class MainWindow(QMainWindow):
         self.closed.emit()
 
     def show_help(self):
-        QMessageBox.information(
-            self, "VN Studio 快捷键一览",
-            "\n".join([
-                "── 文件 ──",
-                "  Ctrl+N   新建项目        Ctrl+O  打开项目",
-                "  Ctrl+S   保存            Ctrl+Shift+S  另存为",
-                "  Ctrl+E   导出文档(txt/md/docx)",
-                "",
-                "── 编辑 ──",
-                "  Ctrl+Z / Ctrl+Y  撤销 / 重做",
-                "  Ctrl+F   查找(Enter 下一个, Shift+Enter 上一个)",
-                "  Ctrl+H   查找/替换(打开同一栏)",
-                "",
-                "── 写作插入 ──",
-                "  Ctrl+K   打开角色面板(双击角色名插入对话)",
-                "  Ctrl+1~9 快速插入前 9 位角色对话",
-                "  角色面板:「+ 新增角色」按钮 / 右键角色:插入对话、重命名、删除、复制名称",
-                "  Ctrl+B   插入背景 [bg:名称]",
-                "  Ctrl+M   插入音乐 [bgm:名称]",
-                "  Ctrl+Shift+M  插入音效 [sfx:名称]",
-                "  插入→对话格式:切换 「」内置 / 外置 / 无引号",
-                "",
-                "── 章节 ──",
-                "  Ctrl+Shift+N  新建章节    Ctrl+Alt+N  新建子章节",
-                "  F2  重命名     Delete  删除(含子章节)",
-                "  Ctrl+Alt+↑/↓  上移/下移    Ctrl+Alt+←/→  上一/下一章节",
-                "",
-                "── 视图 ──",
-                "  Ctrl+D  显示/隐藏大纲    Ctrl+Shift+D  显示/隐藏素材库",
-                "  大纲面板:大纲树 / 场景卡片 双视图",
-                "  视图→文字大小:小/中/大 三档预设",
-                "  视图→写作背景:深色/米黄纸/护眼绿/自定义图片",
-                "  大纲面板按钮:并入正文 / 小窗 / 最小化",
-                "",
-                "── 其他 ──",
-                "  自动保存:每 60 秒(已有保存路径时)",
-                "  素材库面板:双击素材名直接插入",
-                "  状态栏:番茄钟(工作25分/休息5分)+ 本地时间",
-            ]))
+        HelpDialog(self).exec()
+
+# --------------------------------------------------------------------------
+# 模块化使用指南(F1)
+# --------------------------------------------------------------------------
+
+class HelpDialog(QDialog):
+    """模块化快捷键帮助:HTML 卡片式分组展示。"""
+
+    HTML = """
+<body style="font-family:'微软雅黑',sans-serif;background:#1b1d21;color:#d6d8dc;margin:0;padding:12px;">
+<h2 style="color:#e8ecf4;margin:0 0 4px;">VN Studio · 使用指南</h2>
+<p style="color:#8b9199;font-size:12px;margin:0 0 14px;">视觉小说剧本创作器 —— 快捷键与模块速查</p>
+
+<div style="background:#232529;border:1px solid #31343a;border-radius:10px;padding:10px 14px;margin-bottom:10px;">
+<h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">📁 文件</h3>
+<table style="border-collapse:collapse;width:100%;font-size:13px;">
+<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">Ctrl+N / Ctrl+O</td><td style="padding:3px 8px;">新建项目 / 打开项目(多项目=新标签)</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+S / Ctrl+Shift+S</td><td style="padding:3px 8px;">保存 / 另存为(首次保存选一次路径,之后自动覆盖)</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+E</td><td style="padding:3px 8px;">导出文档(txt / md / docx / Ren'Py 脚本)</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+W / Ctrl+Q</td><td style="padding:3px 8px;">关闭当前项目 / 退出全部</td></tr>
+</table>
+</div>
+
+<div style="background:#232529;border:1px solid #31343a;border-radius:10px;padding:10px 14px;margin-bottom:10px;">
+<h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">✏️ 编辑</h3>
+<table style="border-collapse:collapse;width:100%;font-size:13px;">
+<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">Ctrl+Z / Ctrl+Y</td><td style="padding:3px 8px;">撤销 / 重做</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+F / Ctrl+H</td><td style="padding:3px 8px;">查找(Enter 下一个) / 查找替换</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+Shift+F</td><td style="padding:3px 8px;">跨章节全文搜索(双击结果跳转定位)</td></tr>
+</table>
+</div>
+
+<div style="background:#232529;border:1px solid #31343a;border-radius:10px;padding:10px 14px;margin-bottom:10px;">
+<h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">🎭 写作插入</h3>
+<table style="border-collapse:collapse;width:100%;font-size:13px;">
+<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">Ctrl+K</td><td style="padding:3px 8px;">打开角色面板(双击角色名插入对话)</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+1 ~ Ctrl+9</td><td style="padding:3px 8px;">快速插入前 9 位角色对话</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+B / Ctrl+M / Ctrl+Shift+M</td><td style="padding:3px 8px;">插入背景 / 音乐 / 音效素材名</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+Alt+C</td><td style="padding:3px 8px;">插入分支选择肢 [choice:提示语]</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">插入 → 对话格式</td><td style="padding:3px 8px;">「」内置 / 外置 / 无引号</td></tr>
+</table>
+</div>
+
+<div style="background:#232529;border:1px solid #31343a;border-radius:10px;padding:10px 14px;margin-bottom:10px;">
+<h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">📚 章节</h3>
+<table style="border-collapse:collapse;width:100%;font-size:13px;">
+<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">Ctrl+Shift+N / Ctrl+Alt+N</td><td style="padding:3px 8px;">新建章节 / 新建子章节</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">F2 / Delete</td><td style="padding:3px 8px;">重命名 / 删除(含子章节)</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+Alt+↑/↓</td><td style="padding:3px 8px;">章节上移 / 下移</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+Alt+←/→</td><td style="padding:3px 8px;">上一章节 / 下一章节</td></tr>
+</table>
+</div>
+
+<div style="background:#232529;border:1px solid #31343a;border-radius:10px;padding:10px 14px;margin-bottom:10px;">
+<h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">🖼️ 视图</h3>
+<table style="border-collapse:collapse;width:100%;font-size:13px;">
+<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">Ctrl+D / Ctrl+Shift+D</td><td style="padding:3px 8px;">显示/隐藏 大纲面板 / 素材库面板</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">大纲面板</td><td style="padding:3px 8px;">大纲树 / 场景卡片 / 思维导图画布 三视图</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">视图菜单</td><td style="padding:3px 8px;">书写字体 / 文字大小 / 写作背景(整窗主题联动) / 空页提示</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">画布操作</td><td style="padding:3px 8px;">拖节点=移动;拖右侧橙色端口=连线;中键拖动=平移;滚轮=缩放;Delete=删选中连线</td></tr>
+</table>
+</div>
+
+<div style="background:#232529;border:1px solid #31343a;border-radius:10px;padding:10px 14px;margin-bottom:10px;">
+<h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">🏷️ 正文标记速查</h3>
+<table style="border-collapse:collapse;width:100%;font-size:13px;">
+<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">[bg:名称] / [bgm:名称] / [sfx:名称]</td><td style="padding:3px 8px;">背景 / 音乐 / 音效(素材名可从右侧面板选)</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">[choice:提示语]</td><td style="padding:3px 8px;">分支选择肢,选项=该章节子章节标题</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">角色名:「台词」</td><td style="padding:3px 8px;">对话;支持 「」外置 / 无引号 两种格式</td></tr>
+</table>
+</div>
+
+<div style="background:#232529;border:1px solid #31343a;border-radius:10px;padding:10px 14px;">
+<h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">⚙️ 其他</h3>
+<table style="border-collapse:collapse;width:100%;font-size:13px;">
+<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">自动保存</td><td style="padding:3px 8px;">每 60 秒(已有保存路径时);启动自动恢复上次项目</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">素材库面板</td><td style="padding:3px 8px;">双击插入;右键 关联文件/重命名/删除;+ 按钮新增</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">状态栏</td><td style="padding:3px 8px;">番茄钟(点击时间可输入分钟)+ 本地时钟</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">项目文件</td><td style="padding:3px 8px;">默认保存到 我的文档/VNStudioProjects/,单 JSON 文件</td></tr>
+</table>
+</div>
+</body>
+"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("VN Studio · 使用指南")
+        self.resize(680, 700)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        browser = QTextBrowser(self)
+        browser.setHtml(self.HTML)
+        lay.addWidget(browser, 1)
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Close, self)
+        btns.rejected.connect(self.accept)
+        lay.addWidget(btns)
+
 
 # --------------------------------------------------------------------------
 # 多项目标签页容器
