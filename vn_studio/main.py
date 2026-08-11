@@ -694,6 +694,19 @@ def run_smoke_test() -> int:
     # 清理连线
     win._refresh_cards()
 
+    # 15.19 查找与跨章节搜索
+    win.editor.setPlainText("第一行\n星祭之灵 出现\n星祭之灵 再出现")
+    win.toggle_find()
+    win.find_bar.find_edit.setText("星祭之灵")
+    assert len(win.find_bar._matches) == 2, "Ctrl+F 查找失败"
+    win.find_bar.hide()
+    from dialogs import SearchDialog as _SD
+    sdlg2 = _SD(win.project, win)
+    sdlg2.query_edit.setText("水无月玲")
+    sdlg2.run_search()
+    assert sdlg2.result_list.count() >= 1, "跨章节搜索失败"
+    sdlg2.close()
+
     # 16. 多项目标签页
     mw = MultiProjectWindow()
     mw.show()

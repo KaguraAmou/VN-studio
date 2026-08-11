@@ -119,12 +119,20 @@ class FindBar(QWidget):
         self.find_edit.setPlaceholderText("查找…(Enter 下一个 / Shift+Enter 上一个)")
         self.case_btn = QPushButton("Aa", self)
         self.case_btn.setCheckable(True)
-        self.case_btn.setToolTip("大小写敏感")
+        self.case_btn.setToolTip("区分大小写(开启后仅匹配完全相同的大小写)")
         self.case_btn.setFixedWidth(38)
         prev_btn = QPushButton("▲ 上一个", self)
+        prev_btn.setToolTip("上一个匹配 (Shift+Enter)")
         next_btn = QPushButton("▼ 下一个", self)
+        next_btn.setToolTip("下一个匹配 (Enter)")
         close_btn = QPushButton("✕", self)
+        close_btn.setToolTip("关闭查找栏 (Esc)")
         close_btn.setFixedWidth(36)
+        # 紧凑按钮:全局按钮 padding 已加大(5px 16px),固定宽度按钮会被
+        # 挤到文字糊在一起,这里单独用小 padding
+        for b in (self.case_btn, prev_btn, next_btn, close_btn):
+            b.setStyleSheet(
+                "QPushButton { padding: 3px 6px; border-radius: 6px; }")
         r1.addWidget(self.find_edit, 1)
         r1.addWidget(self.case_btn)
         r1.addWidget(prev_btn)
@@ -154,7 +162,8 @@ class FindBar(QWidget):
 
     # -- 查找核心 --------------------------------------------------------
     def _flags(self):
-        f = 0
+        # 必须返回 FindFlags 枚举:int 会让 QTextDocument.find 抛 TypeError
+        f = QTextDocument.FindFlag(0)
         if self._case_sensitive:
             f |= QTextDocument.FindFlag.FindCaseSensitively
         return f
