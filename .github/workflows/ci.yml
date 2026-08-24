@@ -1,0 +1,34 @@
+# VN Studio CI —— 单元测试 + 冒烟测试
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r vn_studio/requirements.txt
+          pip install PySide6>=6.6
+
+      - name: Unit tests (data model)
+        working-directory: vn_studio
+        run: python -m pytest tests/ -v
+
+      - name: Smoke test (offscreen)
+        working-directory: vn_studio
+        run: python main.py --smoke
+        env:
+          QT_QPA_PLATFORM: offscreen

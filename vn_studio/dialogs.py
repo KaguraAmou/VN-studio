@@ -347,7 +347,11 @@ EXPORT_EXT = {"txt": ".txt", "md": ".md", "docx": ".docx", "rpy": ".rpy"}
 def _chapter_depth(chapters, ch) -> int:
     d = 0
     while ch.parent:
-        ch = chapters[next(i for i, c in enumerate(chapters) if c.id == ch.parent)]
+        parent = next((c for c in chapters if c.id == ch.parent), None)
+        # 父节点缺失(数据损坏)时按顶层处理,避免 StopIteration 崩溃
+        if parent is None:
+            break
+        ch = parent
         d += 1
     return d
 

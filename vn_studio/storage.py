@@ -164,25 +164,61 @@ class Project:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Project":
-        p = cls(title=d.get("title", "未命名项目"))
-        p.characters = list(d.get("characters", []))
+        """从字典构建 Project,带版本与结构校验。
+
+        版本不匹配或关键结构缺失时抛出 ValueError(而非静默接受),
+        由调用方(load)决定是否回退到 .bak 或报错。
+        """
+        if not isinstance(d, dict):
+            raise ValueError("项目数据格式错误:期望 JSON 对象")
+        version = d.get("version", VERSION)
+        if version != VERSION:
+            raise ValueError(f"项目版本 {version} 不受支持,当前版本为 {VERSION}")
+        p = cls(title=str(d.get("title", "未命名项目")))
+        characters = d.get("characters", [])
+        p.characters = [str(c) for c in characters] if isinstance(characters, list) else []
         mats = d.get("materials", {})
-        p.materials = {k: list(mats.get(k, [])) for k in MATERIAL_KINDS}
+        if isinstance(mats, dict):
+            p.materials = {k: list(mats.get(k, [])) for k in MATERIAL_KINDS}
+        else:
+            p.materials = {k: [] for k in MATERIAL_KINDS}
         mf = d.get("material_files", {})
-        p.material_files = {k: dict(v) for k, v in mf.items()}
-        p.links = list(d.get("links", []))
-        p.chapters = [Chapter.from_dict(c) for c in d.get("chapters", [])]
+        p.material_files = {k: dict(v) for k, v in mf.items()} if isinstance(mf, dict) else {}
+        links = d.get("links", [])
+        p.links = [lk for lk in links if isinstance(lk, dict)] if isinstance(links, list) else []
+        chapters = d.get("chapters", [])
+        p.chapters = [Chapter.from_dict(c) for c in chapters] if isinstance(chapters, list) else []
         return p
 
 
 # --------------------------------------------------------------------------
-# 文件读写(原子写入 + 自动 .bak 备份)
+# 文件读写(原子写入 + 自动 .bak 备份 + 加载防御)
 # --------------------------------------------------------------------------
 
 def load(path: str) -> Project:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return Project.from_dict(data)
+    """加载项目文件。
+
+    失败时按顺序尝试:原始文件 → .bak 备份。解析/校验失败抛出
+    LoadError(带原因),由调用方决定如何提示用户。
+    """
+    data = None
+    errors = []
+    for candidate in (path, path + ".bak"):
+        try:
+            with open(candidate, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            errors.append(f"{candidate}: {e}")
+            continue
+        try:
+            return Project.from_dict(data)
+        except ValueError as e:
+            errors.append(f"{candidate}: {e}")
+    raise LoadError("; ".join(errors))
+
+
+class LoadError(Exception):
+    """项目文件加载失败(解析错误 / 版本不兼容 / 结构损坏)。"""
 
 
 def save(project: Project, path: str) -> None:
@@ -296,10 +332,16 @@ def _depth_of(chapters: list[Chapter], cid: str) -> int:
     def depth(c: Chapter) -> int:
         if c.id in cache:
             return cache[c.id]
-        d = 0 if not c.parent else depth(
-            chapters[next(i for i, x in enumerate(chapters) if x.id == c.parent)]) + 1
+        if not c.parent:
+            d = 0
+        else:
+            parent = next((x for x in chapters if x.id == c.parent), None)
+            # 父节点缺失(数据损坏)时按顶层处理,避免 StopIteration 崩溃
+            d = depth(parent) + 1 if parent is not None else 0
         cache[c.id] = d
         return d
 
-    c = chapters[next(i for i, x in enumerate(chapters) if x.id == cid)]
+    c = next((x for x in chapters if x.id == cid), None)
+    if c is None:
+        return 0
     return depth(c)

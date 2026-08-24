@@ -31,6 +31,14 @@ from storage import (
     MATERIAL_TEMPLATE, MATERIAL_KINDS, Project, dialogue_template, load, save,
 )
 
+# 可安全打开的外部文件扩展名白名单(素材关联文件)
+_SAFE_OPEN_EXTS = frozenset({
+    "png", "jpg", "jpeg", "bmp", "webp", "gif",          # 图片
+    "ogg", "mp3", "wav", "m4a", "flac",                  # 音频
+    "wmv", "mp4", "mkv", "webm", "mov", "avi",           # 视频
+    "txt", "md",                                          # 文本(便于快速查看)
+})
+
 
 # --------------------------------------------------------------------------
 # 状态栏组件:本地时钟 + 番茄钟
@@ -1534,6 +1542,12 @@ class MainWindow(QMainWindow):
     def _open_material_file(self, kind, name):
         path = self.project.material_file(kind, name)
         if path and os.path.exists(path):
+            ext = os.path.splitext(path)[1].lstrip(".").lower()
+            if ext not in _SAFE_OPEN_EXTS:
+                QMessageBox.information(
+                    self, "提示",
+                    f"文件类型 .{ext} 不在安全白名单内,已阻止打开")
+                return
             try:
                 os.startfile(path)      # Windows 默认程序打开
             except OSError:
