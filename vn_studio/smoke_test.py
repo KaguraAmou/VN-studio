@@ -165,7 +165,7 @@ def _run_smoke_test(tmpdir: str) -> int:
             d = Document(out)
             assert any("序章 · 雨夜" in p.text for p in d.paragraphs), "docx 内容缺失"
         os.remove(out)
-        print(f"    导出 {fmt} OK ({msg})")
+        print(f"    Export {fmt} OK")
 
     # 10. 右键相关:参数化操作 + 新交互(对话框用 mock 绕过)
     # 10.1 新建章节=同级(选中子章节后新建)
@@ -487,7 +487,7 @@ def _run_smoke_test(tmpdir: str) -> int:
     assert 'vnstudio_c1 "……你' in rpy, "对话未转换为角色变量"
     assert 'narrator "' in rpy, "旁白未转换"
     os.remove(rpy_path)
-    print(f"    Ren'Py 导出 OK ({msg})")
+    print("    Ren'Py export OK")
 
     # 15.12 Ren'Py 报错规避:特殊字符角色名/素材名清洗
     tricky = _demo()
@@ -956,7 +956,7 @@ def _run_smoke_test(tmpdir: str) -> int:
         assert work.dirty and release.tabs.count() == 1
     assert release.close()
 
-    print("SMOKE OK: 章节/对话/素材/树同步/字号/格式切换/卡片/背景/导出/保存/番茄钟/画布/多项目 全部通过")
+    print("SMOKE OK: editor, canvas, exports, project dashboard and story tools")
     return 0
 
 
