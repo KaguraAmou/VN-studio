@@ -69,7 +69,6 @@ def test_from_dict_tolerates_wrong_field_types():
         "materials": None,
         "material_files": "bad",
         "links": [None, "x"],
-        "chapters": "bad",
     })
     assert p.title == "123"
     assert p.characters == []
@@ -82,7 +81,7 @@ def test_new_chapter_order_and_parent():
     a = p.new_chapter("A")
     b = p.new_chapter("B", parent=a.id)
     c = p.new_chapter("C")
-    assert [x.title for x in p.chapters] == ["A", "C", "B"]
+    assert [x.title for x in p.chapters] == ["A", "B", "C"]
     assert b.parent == a.id
 
 
@@ -192,3 +191,53 @@ def test_load_falls_back_to_bak(tmp_path):
         f.write("corrupted!!!")
     loaded = load(path)   # 原始文件损坏 → 自动回退 .bak(存的是 v1)
     assert loaded.title == "v1"
+
+
+def test_failed_replace_leaves_original_and_backup_readable(tmp_path, monkeypatch):
+    path = tmp_path / "project.json"
+    save(Project(title="现有版本"), path)
+    original_replace = os.replace
+
+    def reject_main(source, destination):
+        if destination == str(path):
+            raise PermissionError("目标不可写")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", reject_main)
+    with pytest.raises(PermissionError):
+        save(Project(title="新版本"), path)
+    assert load(path).title == "现有版本"
+    assert load(str(path) + ".bak").title == "现有版本"
+    assert not list(tmp_path.glob(".vnstudio_*.tmp"))
+
+
+def test_recovered_backup_is_preserved_when_saving(tmp_path):
+    path = tmp_path / "project.json"
+    backup = tmp_path / "project.json.bak"
+    save(Project(title="可读备份"), backup)
+    path.write_bytes(b"\xff invalid encoding")
+    loaded = load(path)
+    assert loaded.backup_recovery_path
+    loaded.title = "继续写作"
+    save(loaded, path)
+    assert not loaded.backup_recovery_path
+    assert load(path).title == "继续写作"
+    assert load(backup).title == "可读备份"
+
+
+def test_legacy_subtree_order_and_canvas_setting():
+    project = Project.from_dict({"chapters": [
+        {"id": "parent"}, {"id": "sibling", "parent": False}, {"id": "child", "parent": "parent"},
+    ], "links": [{"id": "link", "from": "parent", "to": "sibling"}]})
+    assert [chapter.id for chapter in project.chapters] == ["parent", "child", "sibling"]
+    assert project.chapters[-1].parent == ""
+    assert not project.use_canvas_flow
+    assert Project().use_canvas_flow
+    assert not Project.from_dict(project.to_dict()).use_canvas_flow
+
+
+@pytest.mark.parametrize("chapters", ["broken", [{"id": "a", "parent": "a"}],
+                                    [{"id": "a"}, {"id": "a"}]])
+def test_structurally_invalid_chapters_are_rejected(chapters):
+    with pytest.raises(ValueError):
+        Project.from_dict({"chapters": chapters})

@@ -1,14 +1,17 @@
 """VN Studio —— 对话框与小组件:快速选择器、查找替换栏、素材管理器。"""
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from renpy_export import compile_script
 from storage import (
     MATERIAL_LABELS, MATERIAL_KINDS, Project, collect_subtree,
 )
@@ -356,7 +359,8 @@ def _chapter_depth(chapters, ch) -> int:
     return d
 
 
-def write_export(path: str, fmt: str, chapters, chapters_all) -> str:
+def write_export(path: str, fmt: str, chapters, chapters_all, *,
+                 project: Project | None = None, standalone: bool = True) -> str:
     """写导出文件,返回用于提示的描述。"""
     if fmt == "txt":
         with open(path, "w", encoding="utf-8") as f:
@@ -391,76 +395,12 @@ def write_export(path: str, fmt: str, chapters, chapters_all) -> str:
         doc.save(path)
         return f"已导出 Word 文档,{len(chapters)} 个章节"
     if fmt == "rpy":
-        import re
-        out = []
-        char_ids: dict[str, str] = {}     # 角色名 -> cN
-        char_defs: list[tuple[str, str]] = []   # (cN, 显示名)
-
-        def safe_token(s: str) -> str:
-            # 保留中英文/数字/下划线,其余替换为下划线(Ren'Py 语法安全)
-            return re.sub(r"[^\w\u4e00-\u9fff]", "_", s)
-
-        # 章节 id -> label 编号(导出范围内按序遍历)
-        label_map = {ch.id: f"ch{i}" for i, ch in enumerate(chapters, 1)}
-
-        for idx, ch in enumerate(chapters, 1):
-            out.append(f"label ch{idx}:")
-            out.append(f"    # {ch.title}")
-            for raw in ch.content.split("\n"):
-                line = raw.strip()
-                if not line:
-                    continue
-                # 分支选择肢:[choice] 或 [choice:提示语] —— 选项 = 子章节标题
-                if line.startswith("[choice"):
-                    caption = ""
-                    if line.startswith("[choice:"):
-                        caption = line[len("[choice:"):].rstrip("]").strip()
-                    children = [c for c in chapters if c.parent == ch.id]
-                    out.append("    menu:")
-                    if caption:
-                        out.append(f'        "{caption}"')
-                    for c in children:
-                        out.append(f'        "{c.title}":')
-                        out.append(
-                            f"            jump {label_map[c.id]}")
-                    if not children:
-                        out.append('        "(无分支)":')
-                        out.append("            pass")
-                    continue
-                m = re.match(r"^\[(bg|bgm|sfx):(.+?)\]$", line)
-                if m:
-                    kind, name = m.group(1), m.group(2).strip()
-                    name = safe_token(name)
-                    if kind == "bg":
-                        out.append(f"    scene {name}")
-                    elif kind == "bgm":
-                        out.append(f'    play music "{name}"')
-                    else:
-                        out.append(f'    play sound "{name}"')
-                    continue
-                # 三种对话格式:「角色」:「」/ 角色:「」/ 角色: 内容
-                m = (re.match(r"^「(.+?)」:「(.+?)」$", line)
-                     or re.match(r"^(.+?):「(.+?)」$", line)
-                     or re.match(r"^(.+?):\s*(.+)$", line))
-                if m and not m.group(1).startswith("["):
-                    role = m.group(1).strip()
-                    text = m.group(2).strip()
-                    cid = char_ids.get(role)
-                    if cid is None:
-                        cid = f"c{len(char_ids) + 1}"
-                        char_ids[role] = cid
-                        char_defs.append((cid, role))
-                    out.append(f'    {cid} "{text}"')
-                    continue
-                out.append(
-                    f'    narrator "{line.replace(chr(34), chr(39))}"')
-            out.append("    return\n")
-        header = [f'define {cid} = Character("{name.replace(chr(34), chr(39))}")'
-                  for cid, name in char_defs]
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(header + [""] + [out and "\n".join(out) or ""]))
-        return (f"已导出 Ren'Py 脚本,{len(chapters)} 个章节,"
-                f"{len(char_defs)} 个角色")
+        project = project if project is not None else Project(chapters=list(chapters_all))
+        output = Path(path)
+        text, message = compile_script(project, (ch.id for ch in chapters), output.parent,
+                                       standalone=standalone, follow_links=True)
+        output.write_text(text, encoding="utf-8")
+        return message
     raise ValueError(f"未知导出格式: {fmt}")
 
 
@@ -492,6 +432,16 @@ class ExportDialog(QDialog):
             self.scope_combo.setEnabled(False)
         lay.addWidget(self.scope_combo)
 
+        self.entry_check = QCheckBox("生成游戏入口 label start", self)
+        self.entry_check.setChecked(True)
+        self.rpy_hint = QLabel(self)
+        self.rpy_hint.setWordWrap(True)
+        lay.addWidget(self.entry_check)
+        lay.addWidget(self.rpy_hint)
+        self.fmt_combo.currentIndexChanged.connect(self._update_format)
+        self.entry_check.toggled.connect(self._update_format)
+        self._update_format()
+
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
             | QDialogButtonBox.StandardButton.Cancel, self)
@@ -499,6 +449,16 @@ class ExportDialog(QDialog):
         btns.accepted.connect(self._do_export)
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
+
+    def _update_format(self):
+        renpy = self.fmt_combo.currentData() == "rpy"
+        self.entry_check.setVisible(renpy)
+        self.rpy_hint.setVisible(renpy)
+        entry_help = ("新游戏请替换模板项目自带的 script.rpy，避免重复的 start 入口。"
+                      if self.entry_check.isChecked() else
+                      "在已有脚本中使用 jump vnstudio_entry 进入剧本。")
+        self.rpy_hint.setText("保存到 Ren’Py 项目的 game 目录。当前章节导出会同时纳入路线目标。\n"
+                              + entry_help)
 
     def _do_export(self):
         fmt = self.fmt_combo.currentData()
@@ -518,7 +478,8 @@ class ExportDialog(QDialog):
         if not path.lower().endswith(EXPORT_EXT[fmt]):
             path += EXPORT_EXT[fmt]
         try:
-            msg = write_export(path, fmt, chapters, self.project.chapters)
+            msg = write_export(path, fmt, chapters, self.project.chapters,
+                               project=self.project, standalone=self.entry_check.isChecked())
         except Exception as e:
             QMessageBox.critical(self, "导出失败", str(e))
             return

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 import sys
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QSettings, QTimer
 from PySide6.QtGui import (
     QColor, QContextMenuEvent, QImage, QPalette,
 )
@@ -20,12 +21,22 @@ import theme
 from app import (
     MainWindow, MultiProjectWindow, PortItem, make_card_widget, resource_path,
 )
+from app_settings import app_settings
 from storage import MATERIAL_LABELS, demo_project, load, save
 
 
 def run_smoke_test() -> int:
     """离屏构建窗口,模拟核心操作,验证后退出。"""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    with TemporaryDirectory(prefix="vnstudio_smoke_") as directory:
+        QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+        QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, directory)
+        with patch("app.DEFAULT_PROJECTS_DIR", os.path.join(directory, "projects")), \
+                patch("app.PORTABLE_PROJECTS_DIR", os.path.join(directory, "portable")):
+            return _run_smoke_test(directory)
+
+
+def _run_smoke_test(tmpdir: str) -> int:
     app = QApplication(sys.argv)
     app.setStyleSheet(theme.QSS)
 
@@ -92,7 +103,6 @@ def run_smoke_test() -> int:
     assert win.card_list.count() == len(win.project.chapters), "卡片数量不符"
 
     # 8. 写作背景预设(viewport 样式表 + 整窗主题联动)
-    tmpdir = os.environ.get("TEMP", ".")
     win._set_bg_preset("paper")
     vqss = win.editor.viewport().styleSheet()
     assert "#e8dfcb" in vqss, "米纸背景未生效"
@@ -141,7 +151,6 @@ def run_smoke_test() -> int:
     os.remove(img_path)
 
     # 9. 导出 txt / md / docx
-    tmpdir = os.environ.get("TEMP", ".")
     from dialogs import write_export
     chapters = win.project.chapters
     for fmt, ext in (("txt", ".txt"), ("md", ".md"), ("docx", ".docx")):
@@ -471,11 +480,11 @@ def run_smoke_test() -> int:
     msg = write_export(rpy_path, "rpy", rpy_chapters, rpy_chapters)
     with open(rpy_path, "r", encoding="utf-8") as f:
         rpy = f.read()
-    assert "label ch1:" in rpy, "缺少 label"
-    assert "scene 神社参道" in rpy, "背景未转换"
-    assert 'play music "ame_no_yoru"' in rpy, "音乐未转换"
-    assert 'define c1 = Character("藤原千夏")' in rpy, "角色 define 未生成"
-    assert 'c1 "……你' in rpy, "对话未转换为角色变量"
+    assert "label start:" in rpy and "label vnstudio_ch_" in rpy, "缺少 label"
+    assert "# 素材待接入 [bg:神社参道]" in rpy, "背景未保留"
+    assert "# 素材待接入 [bgm:ame_no_yoru]" in rpy, "音乐未保留"
+    assert 'define vnstudio_c1 = Character("藤原千夏")' in rpy, "角色 define 未生成"
+    assert 'vnstudio_c1 "……你' in rpy, "对话未转换为角色变量"
     assert 'narrator "' in rpy, "旁白未转换"
     os.remove(rpy_path)
     print(f"    Ren'Py 导出 OK ({msg})")
@@ -490,9 +499,10 @@ def run_smoke_test() -> int:
     write_export(rpy2, "rpy", tricky.chapters, tricky.chapters)
     with open(rpy2, "r", encoding="utf-8") as f:
         rpy2_text = f.read()
-    assert 'define c1 = Character("林晚(内心)")' in rpy2_text, "特殊角色名未定义"
-    assert 'c1 "这不对……"' in rpy2_text, "特殊角色台词未转换"
-    assert "scene 雨夜_天台_" in rpy2_text, "特殊素材名未清洗"
+    assert 'define vnstudio_c1 = Character("林晚(内心)")' in rpy2_text, "特殊角色名未定义"
+    assert 'vnstudio_c1 "这不对……"' in rpy2_text, "特殊角色台词未转换"
+    assert "# 素材待接入 [bg:雨夜 天台!]" in rpy2_text, "特殊素材名未保留"
+    assert r'她说:\"你好\"。' in rpy2_text, "原文引号未保留"
     os.remove(rpy2)
 
     # 15.13 素材文件关联
@@ -523,9 +533,9 @@ def run_smoke_test() -> int:
     p.add_material("bg", "校舍屋顶")
 
     # 15.14 默认项目目录
-    from app import DEFAULT_PROJECTS_DIR, ensure_projects_dir
-    ensure_projects_dir()
-    assert os.path.isdir(DEFAULT_PROJECTS_DIR), "默认项目目录未创建"
+    from app import ensure_projects_dir
+    with patch("app.DEFAULT_PROJECTS_DIR", os.path.join(tmpdir, "projects")):
+        assert os.path.isdir(ensure_projects_dir()), "默认项目目录未创建"
 
     # 15.15 对话插入交互:写完一句后光标在「」内,再插入新对话
     # 必须换行另起且不截断上一句
@@ -558,7 +568,7 @@ def run_smoke_test() -> int:
     # 15.17 Ren'Py 选择肢导出:选项 = 子章节标题,按序 jump
     branch = _demo()
     ch2 = branch.chapters[1]           # 第一章·转学生
-    ch2.content = "[choice:你选择?]\n\n[bg:天台]"
+    ch2.content = "[bg:天台]\n\n[choice:你选择?]"
     branch.chapters[2].title = "去天台"          # 原子章节改名为选项
     branch.new_chapter("留在教室", ch2.id)       # 第二个子章节 = 第二个选项
     rpy3 = os.path.join(tmpdir, "vnstudio_choice.rpy")
@@ -569,8 +579,7 @@ def run_smoke_test() -> int:
     assert '"你选择?"' in rpy3_text, "菜单提示缺失"
     assert '"去天台":' in rpy3_text and '"留在教室":' in rpy3_text, \
         "选项未取子章节标题"
-    assert "jump ch3" in rpy3_text and "jump ch4" in rpy3_text, \
-        "选项未按子章节跳转"
+    assert rpy3_text.count("            jump vnstudio_ch_") == 2, "选项未按子章节跳转"
     os.remove(rpy3)
 
     # 15.18 画布自由连线(多对多,分支汇聚)
@@ -755,26 +764,197 @@ def run_smoke_test() -> int:
     mw.close()
     assert mw.tabs.count() == 0 or not mw.isVisible(), "容器关闭后仍有标签"
 
-    # 16.2 最近项目记忆:保存即记录,启动即恢复(不再默认示例)
-    from PySide6.QtCore import QSettings as _QS
-    st = _QS("VNStudio", "VNStudio")
-    st.setValue("recent_projects", "[]")
-    w1.filepath = os.path.join(tmpdir, "recent_test.json")
-    w1.save_project()
-    raw = str(st.value("recent_projects", "[]"))
-    assert "recent_test.json" in raw, "保存后未记录最近项目"
-    mw2 = MultiProjectWindow()
-    assert mw2.restore_recent() == 1, "最近项目恢复数量不符"
-    assert mw2.tabs.count() == 1, "恢复后标签数不符"
-    assert mw2.tabs.widget(0).filepath.endswith("recent_test.json"), \
-        "恢复的项目路径不符"
-    mw2.tabs.widget(0).dirty = False
-    mw2.close()
-    os.remove(os.path.join(tmpdir, "recent_test.json"))
-    st.setValue("recent_projects", "[]")
-    mw3 = MultiProjectWindow()
-    assert mw3.restore_recent() == 0, "清空记录后不应恢复"
-    mw3.close()
+    # 16.2 首页合并已保存文件和最近记录，点击才打开项目。
+    from app import PORTABLE_PROJECTS_DIR
+    from project_library import recent_paths
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QMenu, QPushButton
+
+    settings = app_settings()
+    assert os.path.commonpath([tmpdir, os.path.normpath(settings.fileName())]) == tmpdir
+    settings.setValue("recent_projects", "[]")
+    projects_dir = ensure_projects_dir()
+    outside = os.path.join(tmpdir, "外部剧本.json")
+    discovered = os.path.join(projects_dir, "笔记.json")
+    settings_file = os.path.join(projects_dir, "settings.json")
+    sample = demo_project()
+    sample.title = "远方剧本"
+    w_recent = MainWindow(sample, outside)
+    assert w_recent.save_project()
+    assert recent_paths(settings) == [outside]
+    w_recent.close()
+    sample.title = "未打开的故事"
+    save(sample, discovered)
+    with open(settings_file, "w", encoding="utf-8") as file:
+        file.write("{}")
+    os.mkdir(PORTABLE_PROJECTS_DIR)
+    sample.title = "便携剧本"
+    save(sample, os.path.join(PORTABLE_PROJECTS_DIR, "便携项目.json.bak"))
+    settings.setValue("recent_projects", _json.dumps([outside, discovered, outside]))
+
+    dashboard = MultiProjectWindow()
+    dashboard.show()
+    app.processEvents()
+    assert dashboard.tabs.count() == 0
+    assert dashboard.pages.currentWidget() is dashboard.home
+    assert dashboard.home.count.text() == "3 个项目"
+    dashboard.home.search.setText("未打开")
+    assert dashboard.home.count.text() == "1 个项目"
+    dashboard.home.search.setText("不存在")
+    assert dashboard.home.empty.isVisible()
+    dashboard.home.search.clear()
+    project_card = next(card for card in dashboard.home.findChildren(QPushButton)
+                        if card.accessibleName() == "远方剧本")
+    def select_card_menu(label):
+        seen = []
+
+        def choose():
+            menu = QApplication.activePopupWidget()
+            if not isinstance(menu, QMenu):
+                return
+            actions = {action.text(): action for action in menu.actions() if not action.isSeparator()}
+            seen.extend(actions)
+            if label in actions:
+                menu.setActiveAction(actions[label])
+                QTest.keyClick(menu, Qt.Key.Key_Return)
+            else:
+                menu.close()
+
+        pos = QPoint(40, 40)
+        event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos, project_card.mapToGlobal(pos))
+        QTimer.singleShot(0, choose)
+        QApplication.sendEvent(project_card, event)
+        assert seen == ["打开项目", "打开所在文件夹", "复制项目路径", "移至回收站…"]
+
+    with patch("app.QDesktopServices.openUrl", return_value=True) as open_folder:
+        select_card_menu("打开所在文件夹")
+        assert os.path.normpath(open_folder.call_args.args[0].toLocalFile()) == os.path.dirname(outside)
+    assert dashboard.tabs.count() == 0
+    select_card_menu("打开项目")
+    assert dashboard.tabs.count() == 1
+    active = dashboard.tabs.currentWidget()
+    assert active.filepath == outside
+    active.editor.insertPlainText("首页往返保留草稿")
+    dashboard.show_home()
+    with patch("app.QMessageBox.warning") as warning, patch("app.QFile") as trash:
+        dashboard.home.trash_requested.emit(outside)
+        warning.assert_called_once()
+        trash.assert_not_called()
+    assert dashboard.home.resume.isVisible()
+    dashboard.home.resume.click()
+    assert dashboard.pages.currentWidget() is dashboard.tabs
+    assert dashboard.tabs.currentWidget() is active and active.dirty
+    dashboard.show_home()
+    dashboard.home.project_requested.emit(outside)
+    assert dashboard.tabs.count() == 1 and dashboard.tabs.currentWidget() is active
+    active.dirty = False
+    dashboard.close_current_tab()
+    assert dashboard.tabs.count() == 0
+    assert dashboard.pages.currentWidget() is dashboard.home and dashboard.isVisible()
+    backup = outside + ".bak"
+    save(sample, backup)
+    with patch("app.QMessageBox.question", return_value=QMessageBox.StandardButton.Cancel) as confirm, \
+            patch("app.QFile") as trash:
+        dashboard.home.trash_requested.emit(outside)
+        assert outside in confirm.call_args.args[2] and backup in confirm.call_args.args[2]
+        trash.assert_not_called()
+    assert os.path.isfile(outside) and os.path.isfile(backup)
+
+    with patch("app.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+            patch("app.QFile") as trash, patch("app.QMessageBox.warning") as warning:
+        trash.return_value.moveToTrash.return_value = False
+        dashboard.home.trash_requested.emit(outside)
+        warning.assert_called_once()
+    assert outside in recent_paths(settings)
+    assert os.path.isfile(outside) and os.path.isfile(backup)
+
+    # 模拟回收站移动，验证主文件与备份都处理后，刷新不会重新列出项目。
+    trash_dir = os.path.join(tmpdir, "trash")
+    os.mkdir(trash_dir)
+    class TestTrashFile:
+        def __init__(self, path):
+            self.path = path
+
+        def moveToTrash(self):
+            os.rename(self.path, os.path.join(trash_dir, os.path.basename(self.path)))
+            return True
+
+    project_card = next(card for card in dashboard.home.findChildren(QPushButton)
+                        if card.isVisible() and card.accessibleName() == "远方剧本")
+    with patch("app.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+            patch("app.QFile", TestTrashFile):
+        select_card_menu("移至回收站…")
+    assert outside not in recent_paths(settings)
+    assert sorted(os.listdir(trash_dir)) == sorted([os.path.basename(outside), os.path.basename(backup)])
+    assert dashboard.home.count.text() == "2 个项目"
+    sample_button = next(button for button in dashboard.home.findChildren(QPushButton)
+                         if button.text() == "打开分支示例")
+    QTest.mouseClick(sample_button, Qt.MouseButton.LeftButton)
+    assert dashboard.tabs.count() == 1 and dashboard.tabs.currentWidget().filepath is None
+    dashboard.close()
+    QCoreApplication.processEvents()
+
+    # 17. 新版正常入口：当前改稿、错误定位、两条路线、保存失败与重复打开。
+    from storage import route_demo_project
+    from story_ui import PlayDialog
+    release = MultiProjectWindow()
+    work = release.add_project(route_demo_project())
+    first = work.project.chapters[0]
+    work.editor.setPlainText("刚写的旁白\n[choice")
+    def inspect_export(dlg):
+        assert dlg.project.chapter_by_id(first.id).content.startswith("刚写的旁白")
+        assert dlg.scope_combo.currentData() == "current"
+        return 0
+
+    with patch("app.ExportDialog.exec", new=inspect_export):
+        work.export_doc(first.id)
+
+    def select_issue(dlg):
+        for row in range(dlg.items.count()):
+            if "格式不完整" in dlg.items.item(row).text():
+                dlg.items.setCurrentRow(row)
+                dlg.jump.click()
+                break
+        return dlg.result()
+
+    with patch("app.StoryCheckDialog.exec", new=select_issue):
+        work.check_story()
+        assert work.editor.textCursor().blockNumber() == 1
+    work.editor.setPlainText("刚写的旁白")
+    play = PlayDialog(work._story_snapshot(), first.id)
+    assert play.text.toPlainText() == "刚写的旁白"
+    for option_index in (0, 1):
+        play.restart.click()
+        while not play.options.count():
+            assert play.advance.isEnabled()
+            play.advance.click()
+        play.options.setCurrentRow(option_index)
+        play.advance.click()
+        play.back.click()
+        assert play.options.count() == 2
+        play.options.setCurrentRow(option_index)
+        play.advance.click()
+        while play.advance.isEnabled():
+            play.advance.click()
+        assert play.context.text() == "尾声 · 祭典前夜"
+    play.close()
+
+    project_path = os.path.join(tmpdir, "release.json")
+    with patch("app.save", side_effect=PermissionError("QA 写入失败")), \
+            patch("app.QMessageBox.critical"):
+        assert not work._save_to(project_path)
+        assert work.dirty and work.filepath is None
+    assert work._save_to(project_path)
+    assert release.open_path(project_path) is work and release.tabs.count() == 1
+    work.open_chapter(work.project.chapters[1].id)
+    assert not work.dirty
+    work.editor.insertPlainText("未保存")
+    with patch("app.save", side_effect=PermissionError("QA 写入失败")), \
+            patch("app.QMessageBox.critical"):
+        release._close_tab(0)
+        assert work.dirty and release.tabs.count() == 1
+    assert release.close()
 
     print("SMOKE OK: 章节/对话/素材/树同步/字号/格式切换/卡片/背景/导出/保存/番茄钟/画布/多项目 全部通过")
     return 0

@@ -1,15 +1,16 @@
 """VN Studio —— 主窗口:章节大纲停靠面板 + 正文编辑器 + 素材库 + 全套快捷键。"""
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from datetime import datetime
 
-from PySide6.QtCore import QPoint, QPointF, QSize, Qt, QSettings, QTimer, Signal
+from PySide6.QtCore import QFile, QPoint, QPointF, QSize, Qt, QSignalBlocker, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QAction, QActionGroup, QBrush, QColor, QCursor, QFont, QIcon,
+    QAction, QActionGroup, QBrush, QColor, QCursor, QDesktopServices, QFont, QIcon,
     QKeySequence, QPainter, QPainterPath, QPainterPathStroker, QPalette,
-    QPen,
+    QPen, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
@@ -17,19 +18,26 @@ from PySide6.QtWidgets import (
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem,
     QGraphicsProxyWidget, QGraphicsScene, QGraphicsView, QHBoxLayout,
     QInputDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-    QMessageBox, QPlainTextEdit, QPushButton, QTabWidget, QTextBrowser,
+    QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QTabWidget, QTextBrowser,
     QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
     QWidget,
 )
 
 import theme
+from app_settings import app_settings
+from dashboard import ProjectDashboard
+from project_library import forget_project, list_projects, recent_paths, record_project
 from dialogs import (
     ExportDialog, FindBar, MaterialManager, QuickPickDialog, SearchDialog,
 )
+from story import Story, parse_script
+from story_ui import PlayDialog, StoryCheckDialog
 from storage import (
     DIALOGUE_DEFAULT_STYLE, DIALOGUE_STYLES, MATERIAL_LABELS,
-    MATERIAL_TEMPLATE, MATERIAL_KINDS, Project, dialogue_template, load, save,
+    MATERIAL_TEMPLATE, MATERIAL_KINDS, LoadError, Project, dialogue_template, load, path_key, route_demo_project, save,
 )
+
+log = logging.getLogger(__name__)
 
 # 可安全打开的外部文件扩展名白名单(素材关联文件)
 _SAFE_OPEN_EXTS = frozenset({
@@ -79,7 +87,7 @@ class PomodoroWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.settings = QSettings("VNStudio", "VNStudio")
+        self.settings = app_settings()
         self.work_min = int(self.settings.value(
             "pomodoro/work_min", self.DEFAULT_WORK_MIN))
         self.rest_min = int(self.settings.value(
@@ -203,6 +211,12 @@ BG_PRESETS = {
     "blue": ("暮蓝", "#ccd4dd", "#3d4650"),
 }
 
+# 兼容旧版放在程序旁边的便携项目。
+PORTABLE_PROJECTS_DIR = (
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+    else os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
+)
+
 # 默认项目保存目录(首次另存为/打开项目默认定位)
 DEFAULT_PROJECTS_DIR = os.path.join(
     os.path.expanduser("~"), "Documents", "VNStudioProjects")
@@ -271,7 +285,7 @@ def make_card_widget(ch, parent=None) -> QFrame:
     lay = QVBoxLayout(card)
     lay.setContentsMargins(10, 8, 10, 8)
     lay.setSpacing(4)
-    has_choice = "[choice" in ch.content
+    has_choice = any(beat.kind == "choice" for beat in parse_script(ch.content))
     t = QLabel(("⑂ " if has_choice else "") + ch.title, card)
     t.setObjectName("cardTitle")
     if has_choice:
@@ -505,7 +519,7 @@ class MindMapWidget(QWidget):
     def __init__(self, main, parent=None):
         super().__init__(parent)
         self.main = main
-        self.settings = QSettings("VNStudio", "VNStudio")
+        self.settings = app_settings()
         self.scene = QGraphicsScene(self)
         self.nodes: dict[str, MoveableCard] = {}
         self.edges: list[tuple[str, str, QGraphicsPathItem]] = []
@@ -764,12 +778,13 @@ class MainWindow(QMainWindow):
         self.filepath = filepath
         self.current_id: str | None = None
         self.dirty = False
+        self.path_in_use = None
         self.multi_mode = False          # 由 MultiProjectWindow 置为 True
         self._tree_items: dict[str, QTreeWidgetItem] = {}
         self._suppress_tree_signal = False
 
         # 用户偏好(字号 / 对话格式 / 写作背景),跨会话持久化
-        self.settings = QSettings("VNStudio", "VNStudio")
+        self.settings = app_settings()
         self.font_size = int(self.settings.value("editor/font_size", 14))
         self.font_family = str(self.settings.value(
             "editor/font_family", theme.EDITOR_FONT.split(",")[0].strip()))
@@ -797,6 +812,7 @@ class MainWindow(QMainWindow):
 
         self.rebuild_tree()
         self._select_first_chapter()
+        self._update_window()
 
     # ------------------------------------------------------------------
     # 界面构建
@@ -1032,6 +1048,12 @@ class MainWindow(QMainWindow):
 
         # 导出
         self.act_export = self._act("导出文档…", "Ctrl+E", self.export_doc)
+        self.act_preview = self._act("试玩…", "Ctrl+R", self.preview_story)
+        self.act_check_story = self._act("剧本检查…", "Ctrl+Shift+R", self.check_story)
+        self.act_canvas_flow = QAction("画布自由连线参与剧情", self)
+        self.act_canvas_flow.setCheckable(True)
+        self.act_canvas_flow.setChecked(self.project.use_canvas_flow)
+        self.act_canvas_flow.toggled.connect(self._set_canvas_flow)
 
         # 文字大小:三档预设
         self.font_group = QActionGroup(self)
@@ -1121,7 +1143,7 @@ class MainWindow(QMainWindow):
     def _act(self, text, shortcut, slot) -> QAction:
         a = QAction(text, self)
         a.setShortcut(QKeySequence(shortcut))
-        a.triggered.connect(slot)
+        a.triggered.connect(lambda _checked=False: slot())
         self.addAction(a)
         return a
 
@@ -1157,6 +1179,11 @@ class MainWindow(QMainWindow):
         m_ch.addSeparator()
         m_ch.addActions([self.act_prev_ch, self.act_next_ch])
 
+        m_story = self.menuBar().addMenu("剧本")
+        m_story.addActions([self.act_preview, self.act_check_story])
+        m_story.addSeparator()
+        m_story.addAction(self.act_canvas_flow)
+
         m_view = self.menuBar().addMenu("视图")
         m_view.addActions([self.act_toggle_tree, self.act_toggle_mat])
         m_view.addSeparator()
@@ -1184,7 +1211,7 @@ class MainWindow(QMainWindow):
         # 其余(插入角色/素材、章节操作)由菜单、快捷键、侧边面板承担
         tb.addActions([self.act_new, self.act_open, self.act_save])
         tb.addSeparator()
-        tb.addAction(self.act_export)
+        tb.addActions([self.act_export, self.act_preview, self.act_check_story])
         tb.addSeparator()
         tb.addWidget(self._font_combo)
 
@@ -1407,8 +1434,39 @@ class MainWindow(QMainWindow):
     # 导出
     # ------------------------------------------------------------------
     def export_doc(self, cid: str | None = None):
+        self._save_current_to_model()
         dlg = ExportDialog(self.project, cid or self.current_id, self)
+        if cid:
+            dlg.scope_combo.setCurrentIndex(1)
         dlg.exec()
+
+    def _set_canvas_flow(self, enabled: bool):
+        self.project.use_canvas_flow = enabled
+        self.dirty = True
+        self._update_window()
+
+    def _story_snapshot(self):
+        self._save_current_to_model()
+        if not self.project.chapters:
+            QMessageBox.information(self, "剧本", "请先创建一个章节。")
+            return None
+        return Story(self.project)
+
+    def preview_story(self):
+        if story := self._story_snapshot():
+            PlayDialog(story, self.current_id or next(iter(story.scenes)), self).exec()
+
+    def check_story(self):
+        if story := self._story_snapshot():
+            dlg = StoryCheckDialog(story, self.current_id or next(iter(story.scenes)), self)
+            if dlg.exec() and dlg.target:
+                cid, line = dlg.target
+                self.open_chapter(cid)
+                block = self.editor.document().findBlockByNumber(line - 1)
+                if block.isValid():
+                    self.editor.setTextCursor(QTextCursor(block))
+                    self.editor.centerCursor()
+                    self.editor.setFocus()
 
     # ------------------------------------------------------------------
     # 右键二级菜单:大纲树 / 场景卡片 / 素材库
@@ -1425,10 +1483,10 @@ class MainWindow(QMainWindow):
             a.triggered.connect(lambda: self.open_chapter(cid))
             menu.addSeparator()
         a = menu.addAction("新增章节")
-        a.triggered.connect(self.new_chapter)
+        a.triggered.connect(lambda: self.new_chapter())
         if cid:
             a = menu.addAction("新增子章节")
-            a.triggered.connect(self.new_child_chapter)
+            a.triggered.connect(lambda: self.new_child_chapter())
             menu.addSeparator()
             a = menu.addAction("重命名…")
             a.triggered.connect(lambda: self.rename_chapter(cid))
@@ -1476,7 +1534,7 @@ class MainWindow(QMainWindow):
             a.triggered.connect(lambda: self.new_child_chapter(cid))
         else:
             a = menu.addAction("新增章节")
-            a.triggered.connect(self.new_chapter)
+            a.triggered.connect(lambda: self.new_chapter())
         if ch:
             a = menu.addAction("重命名…")
             a.triggered.connect(lambda: self.rename_chapter(cid))
@@ -1714,18 +1772,30 @@ class MainWindow(QMainWindow):
         self.open_chapter(current.data(0, Qt.ItemDataRole.UserRole))
 
     def _select_first_chapter(self):
-        if self.project.chapters:
-            top = self.tree.topLevelItem(0)
-            if top:
-                self.tree.setCurrentItem(top)
+        top = self.tree.topLevelItem(0)
+        if top:
+            self.open_chapter(top.data(0, Qt.ItemDataRole.UserRole))
+        else:
+            self.current_id = None
+            with QSignalBlocker(self.editor):
+                self.editor.clear()
+            self.editor.setReadOnly(True)
+            self._update_window()
 
     def open_chapter(self, cid: str):
         ch = self.project.chapter_by_id(cid)
-        if ch is None or cid == self.current_id:
+        if ch is None:
+            return
+        if item := self._tree_items.get(cid):
+            with QSignalBlocker(self.tree):
+                self.tree.setCurrentItem(item)
+        if cid == self.current_id:
             return
         self._save_current_to_model()
         self.current_id = cid
-        self.editor.setPlainText(ch.content)
+        self.editor.setReadOnly(False)
+        with QSignalBlocker(self.editor):
+            self.editor.setPlainText(ch.content)
         self._update_window()
         self._refresh_cards()
         idx = self.dock_tabs.currentIndex()
@@ -1906,6 +1976,8 @@ class MainWindow(QMainWindow):
     # 插入:角色对话 / 素材
     # ------------------------------------------------------------------
     def _insert_dialogue(self, name: str):
+        if self.editor.isReadOnly():
+            return
         if not name:
             return
         cursor = self.editor.textCursor()
@@ -1926,7 +1998,7 @@ class MainWindow(QMainWindow):
     def insert_choice_template(self):
         """插入分支选择肢标记 [choice:提示语],选中提示语方便直接修改。
 
-        选项文本 = 该章节的子章节标题(子章节驱动,无需手写选项)。
+        插在章节最后，子章节与画布出线的目标标题就是选项。
         """
         cursor = self.editor.textCursor()
         cursor.movePosition(cursor.MoveOperation.EndOfBlock)
@@ -2025,10 +2097,14 @@ class MainWindow(QMainWindow):
             self._insert_dialogue(self.project.characters[n - 1])
 
     def _insert_material(self, kind: str, name: str):
+        if self.editor.isReadOnly():
+            return
         if not name:
             return
         cursor = self.editor.textCursor()
-        cursor.insertText(MATERIAL_TEMPLATE.format(kind=kind, name=name))
+        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+        prefix = "\n" if cursor.block().text().strip() else ""
+        cursor.insertText(prefix + MATERIAL_TEMPLATE.format(kind=kind, name=name))
         self.editor.setTextCursor(cursor)
         self.editor.setFocus()
 
@@ -2079,6 +2155,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def search_all(self):
         """跨章节搜索:结果双击后跳转章节并定位到行。"""
+        self._save_current_to_model()
         dlg = SearchDialog(self.project, self)
         if dlg.exec() and dlg.selected():
             cid, line_no = dlg.selected()
@@ -2134,8 +2211,17 @@ class MainWindow(QMainWindow):
         ch = self._current_chapter()
         self.lbl_chapter.setText(f"当前: {ch.title if ch else '—'}")
         self.lbl_count.setText(f"字数: {len(self.editor.toPlainText())}")
-        self.lbl_state.setText("● 未保存" if self.dirty else "● 已保存")
+        if self.project.backup_recovery_path:
+            state = "● 已从备份恢复"
+        elif not self.filepath:
+            state = "● 尚未保存"
+        else:
+            state = "● 有未保存修改" if self.dirty else "● 已保存"
+        self.lbl_state.setText(state)
         self.lbl_path.setText(self.filepath or "")
+        editing = self.current_id is not None
+        for action in (self.act_choice, self.act_dialogue, self.act_bg, self.act_bgm, self.act_sfx):
+            action.setEnabled(editing)
 
     def _on_text_changed(self):
         self.dirty = True
@@ -2143,50 +2229,52 @@ class MainWindow(QMainWindow):
 
     def _on_autosave(self):
         if self.dirty and self.filepath:
-            self._save_current_to_model()
-            save(self.project, self.filepath)
-            self.dirty = False
-            self._update_window()
+            self._save_to(self.filepath, automatic=True)
 
-    def save_project(self):
-        if not self.filepath:
-            self.save_project_as()
-            return
+    def _save_to(self, path: str, *, automatic: bool = False) -> bool:
         self._save_current_to_model()
-        save(self.project, self.filepath)
+        try:
+            save(self.project, path)
+        except (OSError, ValueError) as error:
+            log.warning("保存项目失败 %s: %s", path, error)
+            self.lbl_state.setText("● 保存失败")
+            if automatic:
+                self.statusBar().showMessage("自动保存失败，修改仍保留在编辑器中。", 6000)
+            else:
+                QMessageBox.critical(self, "保存失败", f"无法保存项目。可尝试另存为。\n\n{error}")
+            return False
+        self.filepath = path
         self.dirty = False
         self._update_window()
-        self._record_recent()
+        if not automatic:
+            self._record_recent()
+        return True
+
+    def save_project(self) -> bool:
+        return self._save_to(self.filepath) if self.filepath else self.save_project_as()
 
     def _record_recent(self):
-        """把当前项目路径记入最近项目(下次启动自动恢复)。"""
-        if not self.filepath:
-            return
-        import json as _json
-        raw = str(self.settings.value("recent_projects", "[]"))
-        try:
-            paths = _json.loads(raw)
-        except Exception:
-            paths = []
-        if not isinstance(paths, list):
-            paths = []
-        if self.filepath in paths:
-            paths.remove(self.filepath)
-        paths.insert(0, self.filepath)
-        self.settings.setValue("recent_projects", _json.dumps(paths[:8]))
+        if self.filepath:
+            record_project(self.settings, self.filepath)
 
-    def save_project_as(self):
+    def save_project_as(self) -> bool:
         ensure_projects_dir()
         path, _ = QFileDialog.getSaveFileName(
             self, "另存为",
             os.path.join(DEFAULT_PROJECTS_DIR, f"{self.project.title}.json"),
             "VN Studio 项目 (*.json)")
         if not path:
-            return
+            return False
         if not path.lower().endswith(".json"):
             path += ".json"
-        self.filepath = path
-        self.save_project()
+            if os.path.exists(path) and (not self.filepath or path_key(path) != path_key(self.filepath)):
+                answer = QMessageBox.question(self, "覆盖项目", f"{path} 已经存在。确定覆盖？")
+                if answer != QMessageBox.StandardButton.Yes:
+                    return False
+        if self.path_in_use and self.path_in_use(path, self):
+            QMessageBox.warning(self, "路径已打开", "这个项目已在另一标签页中打开，请选择其他路径。")
+            return False
+        return self._save_to(path)
 
     def new_project(self):
         if self.multi_mode:
@@ -2195,6 +2283,8 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             return
         self.project = Project()
+        with QSignalBlocker(self.act_canvas_flow):
+            self.act_canvas_flow.setChecked(self.project.use_canvas_flow)
         self.filepath = None
         self.current_id = None
         self.dirty = False
@@ -2219,6 +2309,8 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "打开失败", f"无法读取项目文件:\n{e}")
             return
+        with QSignalBlocker(self.act_canvas_flow):
+            self.act_canvas_flow.setChecked(self.project.use_canvas_flow)
         self.filepath = path
         self.current_id = None
         self.dirty = False
@@ -2240,23 +2332,19 @@ class MainWindow(QMainWindow):
     # 关闭 / 帮助
     # ------------------------------------------------------------------
     def closeEvent(self, event):
-        self._save_current_to_model()
         if self.dirty:
             if self.filepath:
-                save(self.project, self.filepath)     # 有路径:直接保存
+                if not self.save_project():
+                    event.ignore()
+                    return
             else:
                 ret = QMessageBox.question(
-                    self, "保存项目",
-                    "项目尚未保存,是否保存?",
+                    self, "保存项目", "项目尚未保存，是否保存？",
                     QMessageBox.StandardButton.Save
                     | QMessageBox.StandardButton.Discard
                     | QMessageBox.StandardButton.Cancel)
-                if ret == QMessageBox.StandardButton.Save:
-                    self.save_project_as()
-                    if self.filepath is None:
-                        event.ignore()
-                        return
-                elif ret == QMessageBox.StandardButton.Cancel:
+                if ((ret == QMessageBox.StandardButton.Save and not self.save_project_as())
+                        or ret == QMessageBox.StandardButton.Cancel):
                     event.ignore()
                     return
         event.accept()
@@ -2302,6 +2390,7 @@ class HelpDialog(QDialog):
 <tr><td style="padding:3px 8px;color:#8b9199;width:230px;">Ctrl+K</td><td style="padding:3px 8px;">打开角色面板(双击角色名插入对话)</td></tr>
 <tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+1 ~ Ctrl+9</td><td style="padding:3px 8px;">快速插入前 9 位角色对话</td></tr>
 <tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+B / Ctrl+M / Ctrl+Shift+M</td><td style="padding:3px 8px;">插入背景 / 音乐 / 音效素材名</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+R / Ctrl+Shift+R</td><td style="padding:3px 8px;">试玩 / 剧本检查</td></tr>
 <tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+Alt+C</td><td style="padding:3px 8px;">插入分支选择肢 [choice:提示语]</td></tr>
 <tr><td style="padding:3px 8px;color:#8b9199;">插入 → 对话格式</td><td style="padding:3px 8px;">「」内置 / 外置 / 无引号</td></tr>
 </table>
@@ -2331,7 +2420,7 @@ class HelpDialog(QDialog):
 <h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">🏷️ 正文标记速查</h3>
 <table style="border-collapse:collapse;width:100%;font-size:13px;">
 <tr><td style="padding:3px 8px;color:#8b9199;width:230px;">[bg:名称] / [bgm:名称] / [sfx:名称]</td><td style="padding:3px 8px;">背景 / 音乐 / 音效(素材名可从右侧面板选)</td></tr>
-<tr><td style="padding:3px 8px;color:#8b9199;">[choice:提示语]</td><td style="padding:3px 8px;">分支选择肢,选项=该章节子章节标题</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">[choice:提示语]</td><td style="padding:3px 8px;">放在章节最后，子章节与画布出线的目标标题就是选项</td></tr>
 <tr><td style="padding:3px 8px;color:#8b9199;">角色名:「台词」</td><td style="padding:3px 8px;">对话;支持 「」外置 / 无引号 两种格式</td></tr>
 </table>
 </div>
@@ -2376,16 +2465,34 @@ class MultiProjectWindow(QMainWindow):
         self.resize(1280, 820)
         self.setWindowIcon(QIcon(resource_path("vnstudio.ico")))  # 任务栏图标
 
-        self.tabs = QTabWidget(self)
+        self._closing = False
+        self.settings = app_settings()
+        self.pages = QStackedWidget(self)
+        self.setCentralWidget(self.pages)
+        self.home = ProjectDashboard(DEFAULT_PROJECTS_DIR, PORTABLE_PROJECTS_DIR)
+        self.home.new_requested.connect(self.new_project_tab)
+        self.home.browse_requested.connect(self.open_project_tab)
+        self.home.project_requested.connect(self._open_from_ui)
+        self.home.folder_requested.connect(self._open_project_folder)
+        self.home.trash_requested.connect(self._trash_project)
+        self.home.sample_requested.connect(self.open_sample_project)
+        self.home.refresh_requested.connect(self.refresh_projects)
+        self.home.resume_requested.connect(self.show_editor)
+        self.pages.addWidget(self.home)
+        self.tabs = QTabWidget(self.pages)
         self.tabs.setTabsClosable(True)
         self.tabs.setDocumentMode(True)
         self.tabs.setMovable(True)
         self.tabs.setTabBarAutoHide(True)   # 单项目时不显示标签栏
         self.tabs.tabCloseRequested.connect(self._close_tab)
-        self.setCentralWidget(self.tabs)
+        self.pages.addWidget(self.tabs)
 
-        # 顶层菜单(精简):标签操作收入二级菜单,无工具栏
         m_file = self.menuBar().addMenu("项目")
+        home_action = QAction("项目首页", self)
+        home_action.setShortcut(QKeySequence("Ctrl+Shift+H"))
+        home_action.triggered.connect(self.show_home)
+        m_file.addAction(home_action)
+        m_file.addSeparator()
         m_tags = m_file.addMenu("标签")
         self.act_new_tab = QAction("新建项目标签", self)
         self.act_new_tab.triggered.connect(self.new_project_tab)
@@ -2395,61 +2502,125 @@ class MultiProjectWindow(QMainWindow):
         self.act_close_tab.triggered.connect(self.close_current_tab)
         m_tags.addActions([self.act_new_tab, self.act_open_tab,
                            self.act_close_tab])
+        m_file.addAction("打开分支示例", self.open_sample_project)
         m_file.addSeparator()
         self.act_quit = QAction("退出 VN Studio", self)
         self.act_quit.setShortcut(QKeySequence("Ctrl+Q"))
         self.act_quit.triggered.connect(self.close)
         m_file.addAction(self.act_quit)
+        self.show_home()
+
+    def show_home(self):
+        self.refresh_projects()
+        self.home.resume.setVisible(self.tabs.count() > 0)
+        self.pages.setCurrentWidget(self.home)
+        self.act_close_tab.setEnabled(False)
+        self.act_new_tab.setShortcut(QKeySequence("Ctrl+N"))
+        self.act_open_tab.setShortcut(QKeySequence("Ctrl+O"))
+        self.home.search.setFocus()
+
+    def show_editor(self):
+        if self.tabs.count():
+            self.pages.setCurrentWidget(self.tabs)
+            self.act_close_tab.setEnabled(True)
+            self.act_new_tab.setShortcut(QKeySequence())
+            self.act_open_tab.setShortcut(QKeySequence())
+            self.tabs.currentWidget().editor.setFocus()
+
+    def refresh_projects(self):
+        projects = list_projects(DEFAULT_PROJECTS_DIR, recent_paths(self.settings), PORTABLE_PROJECTS_DIR)
+        self.home.set_projects(projects)
+
+    def open_sample_project(self):
+        self.add_project(route_demo_project())
 
     # -- 标签管理 --------------------------------------------------------
     def add_project(self, project: Project,
                     filepath: str | None = None) -> MainWindow:
         win = MainWindow(project, filepath)
         win.multi_mode = True
+        win.path_in_use = self._find_project
         win.titleChanged.connect(self._on_title_changed)
         win.closed.connect(self._on_win_closed)
         win.newProjectRequested.connect(self.new_project_tab)
         win.openProjectRequested.connect(self.open_project_tab)
         idx = self.tabs.addTab(win, win.tab_label())
         self.tabs.setCurrentIndex(idx)
+        self.show_editor()
+        return win
+
+    def _find_project(self, path: str, exclude=None):
+        key = path_key(path)
+        for index in range(self.tabs.count()):
+            win = self.tabs.widget(index)
+            if win is not exclude and win.filepath and path_key(win.filepath) == key:
+                return win
+        return None
+
+    def open_path(self, path: str) -> MainWindow:
+        path = os.path.abspath(path)
+        if win := self._find_project(path):
+            self.tabs.setCurrentWidget(win)
+            self.show_editor()
+        else:
+            win = self.add_project(load(path), path)
+        win._record_recent()
         return win
 
     def new_project_tab(self):
-        self.add_project(Project())
-
-    def restore_recent(self) -> int:
-        """启动时恢复最近打开过的项目为标签,返回打开数量。"""
-        import json as _json
-        settings = QSettings("VNStudio", "VNStudio")
-        raw = str(settings.value("recent_projects", "[]"))
-        try:
-            paths = _json.loads(raw)
-        except Exception:
-            paths = []
-        opened = 0
-        for p in (paths if isinstance(paths, list) else []):
-            if p and os.path.exists(p):
-                try:
-                    self.add_project(load(p), p)
-                    opened += 1
-                except Exception:
-                    continue
-        return opened
+        project = Project()
+        project.new_chapter("序章")
+        self.add_project(project)
 
     def open_project_tab(self):
-        ensure_projects_dir()
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开项目", DEFAULT_PROJECTS_DIR,
+            self, "打开项目", DEFAULT_PROJECTS_DIR if os.path.isdir(DEFAULT_PROJECTS_DIR) else os.path.expanduser("~"),
             "VN Studio 项目 (*.json)")
-        if not path:
-            return
+        if path:
+            self._open_from_ui(path)
+
+    def _open_from_ui(self, path: str):
         try:
-            project = load(path)
-        except Exception as e:
-            QMessageBox.critical(self, "打开失败",
-                                 f"无法读取项目文件:\n{e}")
+            self.open_path(path)
+        except LoadError as error:
+            QMessageBox.critical(self, "打开失败", f"无法读取项目文件：\n{error}")
+
+    def _open_project_folder(self, path: str):
+        folder = os.path.dirname(path)
+        if not os.path.isdir(folder) or not QDesktopServices.openUrl(QUrl.fromLocalFile(folder)):
+            QMessageBox.warning(self, "无法打开文件夹", folder)
+
+    def _trash_project(self, path: str):
+        if self._find_project(path):
+            QMessageBox.warning(self, "项目正在编辑", "请先关闭该项目的编辑标签，再将其移至回收站。")
             return
-        self.add_project(project, os.path.abspath(path))
+        files = [candidate for candidate in (path, path + ".bak") if os.path.isfile(candidate)]
+        if not files:
+            self.refresh_projects()
+            return
+        details = "\n".join(files)
+        answer = QMessageBox.question(
+            self, "移至回收站",
+            f"要将以下项目文件移至回收站吗？\n\n{details}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        moved = []
+        for candidate in files:
+            # QFile 也能移走目录，因此在实际移动前再次确认是文件。
+            file = QFile(candidate.replace(os.sep, "/"))
+            if not os.path.isfile(candidate) or not file.moveToTrash():
+                message = f"无法将以下文件移至回收站。\n\n{candidate}"
+                if moved:
+                    message += "\n\n已移至回收站的文件：\n" + "\n".join(moved)
+                QMessageBox.warning(self, "移至回收站失败", message)
+                self.refresh_projects()
+                return
+            moved.append(candidate)
+        forget_project(self.settings, path)
+        self.refresh_projects()
 
     def close_current_tab(self):
         idx = self.tabs.currentIndex()
@@ -2458,8 +2629,8 @@ class MultiProjectWindow(QMainWindow):
 
     def _close_tab(self, idx: int):
         win = self.tabs.widget(idx)
-        if win.close():        # closeEvent 处理保存;closed 信号负责移除 tab
-            pass
+        if win is not None:
+            win.close()        # closeEvent 处理保存，closed 信号移除标签
 
     def _on_title_changed(self, title: str):
         win = self.sender()
@@ -2473,13 +2644,17 @@ class MultiProjectWindow(QMainWindow):
         if idx >= 0:
             self.tabs.removeTab(idx)
             win.deleteLater()
-            if self.tabs.count() == 0:
-                self.close()
+            if self.tabs.count() == 0 and not self._closing:
+                self.show_home()
 
     def closeEvent(self, event):
-        while self.tabs.count() > 0:
-            win = self.tabs.widget(0)
-            if not win.close():
-                event.ignore()
-                return
-        event.accept()
+        self._closing = True
+        try:
+            while self.tabs.count() > 0:
+                win = self.tabs.widget(0)
+                if not win.close():
+                    event.ignore()
+                    return
+            event.accept()
+        finally:
+            self._closing = False

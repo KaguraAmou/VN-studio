@@ -1,7 +1,7 @@
 """VN Studio —— 视觉小说创作工作台(入口)。
 
 用法:
-    python main.py                     # 打开示例项目(首次演示)
+    python main.py                     # 打开项目首页
     python main.py 我的小说.json       # 打开指定项目
     python main.py --smoke             # 无界面冒烟测试(自动化验证用)
 """
@@ -10,30 +10,19 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from unittest.mock import patch
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from PySide6.QtCore import QPoint, Qt, QTimer
-from PySide6.QtGui import (
-    QColor, QContextMenuEvent, QImage, QPalette,
-)
-from PySide6.QtWidgets import (
-    QApplication, QInputDialog, QLabel, QMessageBox, QToolBar, QToolButton,
-)
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 import theme
-from app import (
-    MainWindow, MultiProjectWindow, PortItem, make_card_widget, resource_path,
-)
-from storage import MATERIAL_LABELS, demo_project, load, save
+from app import MultiProjectWindow
+from storage import LoadError
 
 log = logging.getLogger("vnstudio")
 
-from smoke_test import run_smoke_test
-
 
 def main() -> int:
+    if "--smoke" in sys.argv:
+        from smoke_test import run_smoke_test
+        return run_smoke_test()
     _setup_logging()
     try:
         return _main()
@@ -55,7 +44,7 @@ def _setup_logging() -> None:
     root.addHandler(console)
     try:
         log_path = os.path.join(
-            os.path.dirname(os.path.abspath(sys.executable)),
+            os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)),
             "vnstudio.log")
         fh = logging.FileHandler(log_path, encoding="utf-8")
         fh.setLevel(logging.INFO)
@@ -67,27 +56,21 @@ def _setup_logging() -> None:
 
 def _main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    if "--smoke" in sys.argv:
-        return run_smoke_test()
-
     app = QApplication(sys.argv)
     app.setApplicationName("VN Studio")
     app.setStyleSheet(theme.QSS)
 
     mw = MultiProjectWindow()
-    opened = 0
-    for a in args:
-        if os.path.exists(a):
-            try:
-                mw.add_project(load(a), os.path.abspath(a))
-                opened += 1
-            except Exception as e:
-                log.warning("无法打开 %s: %s", a, e)
-    if opened == 0:
-        opened = mw.restore_recent()      # 恢复上次保存/打开过的项目
-    if opened == 0:
-        mw.add_project(demo_project())    # 仅首次运行(无任何历史)才显示示例
+    failures = []
+    for path in args:
+        try:
+            mw.open_path(path)
+        except LoadError as error:
+            failures.append(str(error))
+            log.warning("无法打开 %s: %s", path, error)
     mw.show()
+    if failures:
+        QMessageBox.warning(mw, "打开项目失败", "\n\n".join(failures))
     return app.exec()
 
 

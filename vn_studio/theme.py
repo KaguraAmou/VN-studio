@@ -9,11 +9,20 @@ EDITOR_SIZE = 14
 
 QSS = """
 * {
-    font-family: "微软雅黑", "Microsoft YaHei", sans-serif;
+    font-family: "Microsoft YaHei";
     font-size: 13px;
 }
 QMainWindow, QDialog {
     background: #1b1d21;
+}
+QDialog QLabel, QDialog QCheckBox {
+    color: #d6d8dc;
+}
+QPlainTextEdit#storyReading {
+    background: #24272d;
+    color: #e8ecf4;
+    padding: 16px;
+    font-size: 16pt;
 }
 QMenuBar {
     background: #232529;
@@ -292,11 +301,20 @@ LIGHT_PALETTES = {
 
 _LIGHT_TEMPLATE = """
 * {
-    font-family: "微软雅黑", "Microsoft YaHei", sans-serif;
+    font-family: "Microsoft YaHei";
     font-size: 13px;
 }
 QMainWindow, QDialog {
     background: $BG;
+}
+QDialog QLabel, QDialog QCheckBox {
+    color: $FG;
+}
+QPlainTextEdit#storyReading {
+    background: $INPUT;
+    color: $FG_DARK;
+    padding: 16px;
+    font-size: 16pt;
 }
 QMenuBar {
     background: $PANEL;
@@ -547,13 +565,23 @@ def build_light_qss(palette: dict) -> str:
 def build_image_theme(url: str) -> str:
     return f"""
 * {{
-    font-family: "微软雅黑", "Microsoft YaHei", sans-serif;
+    font-family: "Microsoft YaHei";
     font-size: 13px;
 }}
 QMainWindow, QDialog {{
     background-image: url("{url}");
     background-repeat: no-repeat;
     background-position: center;
+}}
+QDialog QLabel, QDialog QCheckBox {{
+    color: #e8ecf4;
+    background: rgba(27, 29, 33, 215);
+}}
+QPlainTextEdit#storyReading {{
+    background: #24272d;
+    color: #e8ecf4;
+    padding: 16px;
+    font-size: 16pt;
 }}
 QMenuBar {{
     background: rgba(23, 25, 29, 190);
