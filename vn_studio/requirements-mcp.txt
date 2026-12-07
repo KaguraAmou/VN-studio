@@ -1,0 +1,3 @@
+# Standalone MCP server, no Qt required
+mcp==1.30.0
+filelock>=3.18,<4

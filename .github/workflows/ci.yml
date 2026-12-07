@@ -21,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r vn_studio/requirements.txt
-          pip install PySide6>=6.6
+          pip install -r vn_studio/requirements-mcp.txt
 
       - name: Unit tests (data model)
         working-directory: vn_studio
@@ -32,3 +32,7 @@ jobs:
         run: python main.py --smoke
         env:
           QT_QPA_PLATFORM: offscreen
+
+      - name: MCP stdio smoke test
+        working-directory: vn_studio
+        run: python smoke_mcp.py

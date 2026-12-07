@@ -22,6 +22,7 @@ from app import (
     MainWindow, MultiProjectWindow, PortItem, make_card_widget, resource_path,
 )
 from app_settings import app_settings
+from mcp_activity import record_activity
 from storage import MATERIAL_LABELS, demo_project, load, save
 
 
@@ -32,7 +33,8 @@ def run_smoke_test() -> int:
         QSettings.setDefaultFormat(QSettings.Format.IniFormat)
         QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, directory)
         with patch("app.DEFAULT_PROJECTS_DIR", os.path.join(directory, "projects")), \
-                patch("app.PORTABLE_PROJECTS_DIR", os.path.join(directory, "portable")):
+                patch("app.PORTABLE_PROJECTS_DIR", os.path.join(directory, "portable")), \
+                patch.dict(os.environ, {"VNSTUDIO_ACTIVITY_DB": os.path.join(directory, "history.sqlite3")}):
             return _run_smoke_test(directory)
 
 
@@ -55,6 +57,74 @@ def _run_smoke_test(tmpdir: str) -> int:
     win.open_chapter(first.id)
     win.editor.setPlainText("测试正文:第一行\n林晚:「你好」")
     win._on_text_changed()
+
+    # 写作大纲独立于正文，并可在停靠及浮动窗口之间切换。
+    assert win.dock_tabs.tabText(0) == "章节"
+    win.toggle_outline()
+    assert win.dock_outline.isVisible() and not win.dock_outline.isFloating()
+    panel = win.outline_panel
+    panel.add_entry()
+    panel.title.setText("铺设伏笔")
+    panel.text.setPlainText("留下一张车票")
+    assert win.project.outline[0].chapter_id == first.id
+    assert win.project.outline[0].text == "留下一张车票"
+    assert "测试正文" in win.editor.toPlainText()
+    win.open_chapter(win.project.chapters[1].id)
+    assert panel.entries.count() == 0
+    panel.follow.setChecked(False)
+    assert panel.text.toPlainText() == "留下一张车票"
+    panel.jump.click()
+    assert win.current_id == first.id
+    win.toggle_outline_float()
+    assert win.dock_outline.isFloating()
+    win.toggle_outline_float()
+    win.toggle_outline()
+    assert not win.dock_outline.isVisible()
+    assert not win.dock_mcp.isVisible()
+    win.act_mcp.trigger()
+    assert win.dock_mcp.isVisible() and "先保存项目" in win.mcp_panel.status.text()
+    assert win.mcp_panel.tool_list.count() == 10
+    win.act_mcp.trigger()
+    assert not win.dock_mcp.isVisible()
+
+    # 桌面打开已保存项目时，能同步 MCP 修改，也能保护未保存正文。
+    external_path = os.path.join(tmpdir, "mcp_sync.json")
+    external = demo_project()
+    save(external, external_path)
+    external_win = MainWindow(load(external_path), external_path)
+    external_win.show()
+    toolbar = external_win.findChild(QToolBar)
+    toolbar.widgetForAction(external_win.act_mcp).click()
+    assert external_win.dock_mcp.isVisible()
+    mcp = external_win.mcp_panel
+    assert "暂无" in mcp.status.text()
+    record_activity(os.path.join(tmpdir, "another_project.json"), "import_materials", count=2)
+    record_activity(external_path, "create_chapter", chapter_id=external.chapters[1].id)
+    external.chapters[0].content = "外部写入"
+    save(external, external_path, expected_revision=external.disk_revision)
+    external_win._poll_project()
+    assert external_win.editor.toPlainText() == "外部写入"
+    assert mcp.activity_list.count() == 1
+    mcp.activity_list.setCurrentRow(0)
+    assert mcp.jump.isEnabled()
+    mcp.jump.click()
+    assert external_win.current_id == external.chapters[1].id
+    external_win.open_chapter(external.chapters[0].id)
+    external_win.editor.setPlainText("桌面未保存草稿")
+    external.chapters[0].content = "第二次外部写入"
+    save(external, external_path, expected_revision=external.disk_revision)
+    record_activity(external_path, "write_chapter", chapter_id=external.chapters[0].id)
+    external_win._poll_project()
+    assert mcp.activity_list.count() == 2
+    assert "草稿仍未保存" in mcp.status.text()
+    assert external_win.editor.toPlainText() == "桌面未保存草稿"
+    assert not external_win._save_to(external_path, automatic=True)
+    assert load(external_path).chapters[0].content == "第二次外部写入"
+    copied_path = os.path.join(tmpdir, "mcp_copy.json")
+    assert external_win._save_to(copied_path)
+    assert external_win.mcp_panel.filepath == copied_path
+    assert external_win.mcp_panel.activity_list.count() == 0
+    external_win.close()
 
     # 2. 角色对话插入(光标行首插入不带换行)
     win.editor.moveCursor(win.editor.textCursor().MoveOperation.Start)
@@ -721,9 +791,12 @@ def _run_smoke_test(tmpdir: str) -> int:
     w2 = mw.add_project(demo_project())
     assert mw.tabs.count() == 2, "标签页数量不符"
     assert mw.tabs.currentWidget() is w2, "新项目未成为当前标签"
+    w2.findChild(QToolBar).widgetForAction(w2.act_mcp).click()
+    assert w2.dock_mcp.isVisible()
     # 切换标签
     mw.tabs.setCurrentIndex(0)
     assert mw.tabs.currentWidget() is w1, "切换标签失败"
+    assert not w1.dock_mcp.isVisible()
     # 标题信号:改名 + 未保存标记 → 标签文字更新
     w1.project.title = "改名项目"
     w1.dirty = True

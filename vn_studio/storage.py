@@ -11,16 +11,20 @@
      "summary": "..", "content": ".."}
   ]
 }
-章节在 JSON 中的顺序 = 大纲树先序遍历顺序(拖拽后由 UI 重排)。
+章节在 JSON 中的顺序 = 章节树先序遍历顺序(拖拽后由 UI 重排)。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from filelock import FileLock
 
 VERSION = 1
 MATERIAL_KINDS = ("bg", "bgm", "sfx")
@@ -53,6 +57,14 @@ class Chapter:
 
 
 @dataclass
+class OutlineEntry:
+    id: str
+    title: str
+    text: str = ""
+    chapter_id: str = ""
+
+
+@dataclass
 class Project:
     title: str = "未命名项目"
     characters: list[str] = field(default_factory=list)
@@ -61,6 +73,8 @@ class Project:
     links: list[dict] = field(default_factory=list)  # 画布自由连线[{id,from,to,kind}]
     chapters: list[Chapter] = field(default_factory=list)
     use_canvas_flow: bool = True   # 缺省的旧项目保持画布连线仅用于规划
+    outline: list[OutlineEntry] = field(default_factory=list)
+    disk_revision: str | None = field(default=None, init=False, repr=False, compare=False)
     backup_recovery_path: str | None = field(default=None, init=False, repr=False, compare=False)
 
     # ---------- 画布自由连线(多对多,任意章节间) ----------
@@ -115,7 +129,36 @@ class Project:
         self.chapters = [c for c in self.chapters if c.id not in dead]
         self.links = [lk for lk in self.links
                       if lk["from"] not in dead and lk["to"] not in dead]
+        for entry in self.outline:
+            if entry.chapter_id in dead:
+                entry.chapter_id = ""
         return list(dead)
+
+    def new_outline_entry(self, title: str, text: str = "", chapter_id: str = "") -> OutlineEntry:
+        if chapter_id and not self.chapter_by_id(chapter_id):
+            raise ValueError("关联章节不存在")
+        entry = OutlineEntry(uuid.uuid4().hex, title, text, chapter_id)
+        self.outline.append(entry)
+        return entry
+
+    def set_chapter_parent(self, chapter_id: str, parent_id: str) -> None:
+        chapter = self.chapter_by_id(chapter_id)
+        if chapter is None or (parent_id and self.chapter_by_id(parent_id) is None):
+            raise ValueError("章节不存在")
+        subtree = collect_subtree(self.chapters, chapter_id)
+        ids = {item.id for item in subtree}
+        if parent_id in ids:
+            raise ValueError("不能把章节移到自身或子章节下")
+        if chapter.parent == parent_id:
+            return
+        self.chapters = [item for item in self.chapters if item.id not in ids]
+        if parent_id:
+            last = collect_subtree(self.chapters, parent_id)[-1]
+            index = self.chapters.index(last) + 1
+        else:
+            index = len(self.chapters)
+        chapter.parent = parent_id
+        self.chapters[index:index] = subtree
 
     # ---------- 角色 ----------
     def add_character(self, name: str) -> bool:
@@ -169,6 +212,7 @@ class Project:
             "links": self.links,
             "use_canvas_flow": self.use_canvas_flow,
             "chapters": [c.to_dict() for c in self.chapters],
+            "outline": [vars(entry).copy() for entry in self.outline],
         }
 
     @classmethod
@@ -237,6 +281,23 @@ class Project:
         if len(ordered) != len(p.chapters):
             raise ValueError("章节大纲存在循环")
         p.chapters = ordered
+        outline = d.get("outline", [])
+        if not isinstance(outline, list):
+            raise ValueError("写作大纲格式错误")
+        outline_ids = set()
+        for raw in outline:
+            if not isinstance(raw, dict):
+                raise ValueError("写作大纲条目格式错误")
+            entry = OutlineEntry(raw.get("id", ""), raw.get("title", ""),
+                                 raw.get("text", ""), raw.get("chapter_id", ""))
+            if not all(isinstance(value, str) for value in vars(entry).values()):
+                raise ValueError("写作大纲字段必须为文本")
+            if not entry.id or entry.id in outline_ids:
+                raise ValueError("写作大纲条目 ID 无效或重复")
+            if entry.chapter_id and entry.chapter_id not in ids:
+                raise ValueError("写作大纲关联的章节不存在")
+            outline_ids.add(entry.id)
+            p.outline.append(entry)
         return p
 
 
@@ -244,7 +305,7 @@ class Project:
 # 文件读写(原子写入 + 自动 .bak 备份 + 加载防御)
 # --------------------------------------------------------------------------
 
-def load(path: str, *, require_chapters: bool = False) -> Project:
+def load(path: str, *, require_chapters: bool = False, recover: bool = True) -> Project:
     """加载项目文件。
 
     失败时按顺序尝试:原始文件 → .bak 备份。解析/校验失败抛出
@@ -252,16 +313,20 @@ def load(path: str, *, require_chapters: bool = False) -> Project:
     """
     path = os.fspath(path)
     errors = []
-    for candidate in (path, path + ".bak"):
+    primary_revision = None
+    for candidate in ((path, path + ".bak") if recover else (path,)):
         try:
-            with open(candidate, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
+            raw = Path(candidate).read_bytes()
+            if candidate == path:
+                primary_revision = _revision(raw)
+            data = json.loads(raw.decode("utf-8-sig"))
             if require_chapters and (not isinstance(data, dict) or "chapters" not in data):
                 raise ValueError("缺少 VN Studio 章节列表")
             project = Project.from_dict(data)
         except (OSError, ValueError) as error:
             errors.append(f"{candidate}: {error}")
             continue
+        project.disk_revision = primary_revision
         if candidate != path:
             project.backup_recovery_path = path_key(path)
         return project
@@ -276,17 +341,44 @@ def path_key(path: str) -> str:
     return os.path.normcase(os.path.realpath(path))
 
 
-def save(project: Project, path: str) -> None:
+class SaveConflict(ValueError):
+    """The project on disk has changed since it was read."""
+
+
+def _revision(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def file_revision(path: str) -> str | None:
+    try:
+        return _revision(Path(path).read_bytes())
+    except FileNotFoundError:
+        return None
+
+
+_UNCHECKED = object()
+
+
+def save(project: Project, path: str, *, expected_revision=_UNCHECKED) -> None:
+    path = os.path.realpath(path)
+    # The lock covers the revision check, backup, and atomic replacement for all writers.
+    with FileLock(path + ".lock", timeout=2):
+        if expected_revision is not _UNCHECKED and file_revision(path) != expected_revision:
+            raise SaveConflict("磁盘上的项目已有更新。请重新打开项目，或另存当前修改。")
+        _save_atomic(project, path)
+
+
+def _save_atomic(project: Project, path: str) -> None:
     """原子保存，替换主文件之前，主文件始终留在原位。"""
     path = os.fspath(path)
     directory = os.path.dirname(os.path.abspath(path))
-    text = json.dumps(project.to_dict(), ensure_ascii=False, indent=2)
+    raw = json.dumps(project.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
     fd, pending = tempfile.mkstemp(prefix=".vnstudio_", suffix=".tmp", dir=directory)
     backup = None
     key = path_key(path)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            file.write(text)
+        with os.fdopen(fd, "wb") as file:
+            file.write(raw)
             file.flush()
             os.fsync(file.fileno())
         if os.path.exists(path) and key != project.backup_recovery_path:
@@ -304,6 +396,7 @@ def save(project: Project, path: str) -> None:
                     os.remove(temp_path)
                 except OSError:
                     pass
+    project.disk_revision = _revision(raw)
     if key == project.backup_recovery_path:
         project.backup_recovery_path = None
 

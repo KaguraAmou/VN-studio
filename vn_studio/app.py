@@ -1,4 +1,4 @@
-"""VN Studio —— 主窗口:章节大纲停靠面板 + 正文编辑器 + 素材库 + 全套快捷键。"""
+"""VN Studio —— 主窗口:章节停靠面板 + 正文编辑器 + 素材库 + 全套快捷键。"""
 from __future__ import annotations
 
 import logging
@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox, QDockWidget, QFileDialog, QFrame,
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem,
     QGraphicsProxyWidget, QGraphicsScene, QGraphicsView, QHBoxLayout,
-    QInputDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QPushButton, QStackedWidget, QTabWidget, QTextBrowser,
     QToolBar, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
     QWidget,
@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
 
 import theme
 from app_settings import app_settings
+from mcp_ui import McpPanel
+from outline_ui import OutlinePanel
 from dashboard import ProjectDashboard
 from project_library import forget_project, list_projects, recent_paths, record_project
 from dialogs import (
@@ -34,7 +36,8 @@ from story import Story, parse_script
 from story_ui import PlayDialog, StoryCheckDialog
 from storage import (
     DIALOGUE_DEFAULT_STYLE, DIALOGUE_STYLES, MATERIAL_LABELS,
-    MATERIAL_TEMPLATE, MATERIAL_KINDS, LoadError, Project, dialogue_template, load, path_key, route_demo_project, save,
+    MATERIAL_TEMPLATE, MATERIAL_KINDS, LoadError, Project, SaveConflict,
+    dialogue_template, file_revision, load, path_key, route_demo_project, save,
 )
 
 log = logging.getLogger(__name__)
@@ -228,7 +231,7 @@ def ensure_projects_dir() -> str:
 
 
 # --------------------------------------------------------------------------
-# 章节大纲树:支持拖拽排序/改层级,完成后同步回模型
+# 章节树:支持拖拽排序/改层级,完成后同步回模型
 # --------------------------------------------------------------------------
 
 class ChapterTree(QTreeWidget):
@@ -270,7 +273,7 @@ PLACEHOLDER_HELP = (
     "  Ctrl+K  角色面板         Ctrl+B 插入背景\n"
     "  Ctrl+M  插入音乐         Ctrl+1~9 快速插入前 9 位角色\n"
     "  Ctrl+S  保存             Ctrl+F 查找/替换  Ctrl+E 导出\n"
-    "  右侧按钮:大纲 可 并入 / 小窗 / 最小化"
+    "  右侧按钮:章节 可 并入 / 小窗 / 最小化"
 )
 
 # 可选的书写字体(默认取 EDITOR_FONT 第一个)
@@ -799,6 +802,8 @@ class MainWindow(QMainWindow):
         self._build_find_bar()
         self._build_dock_tree()
         self._build_dock_materials()
+        self._build_dock_outline()
+        self._build_dock_mcp()
         self._build_actions()
         self._build_menus()
         self._build_toolbar()
@@ -809,6 +814,10 @@ class MainWindow(QMainWindow):
         self._autosave.setInterval(60_000)
         self._autosave.timeout.connect(self._on_autosave)
         self._autosave.start()
+        self._external_updates = QTimer(self)
+        self._external_updates.setInterval(2500)
+        self._external_updates.timeout.connect(self._poll_project)
+        self._external_updates.start()
 
         self.rebuild_tree()
         self._select_first_chapter()
@@ -877,9 +886,9 @@ class MainWindow(QMainWindow):
         ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(4)
         for text, tip, slot in (
-            ("并入正文", "将大纲停靠在正文左侧", lambda: self._set_tree_mode(0)),
-            ("小窗", "将大纲变为浮动小窗", lambda: self._set_tree_mode(1)),
-            ("最小化", "隐藏大纲面板", lambda: self._set_tree_mode(2)),
+            ("并入正文", "将章节面板停靠在正文左侧", lambda: self._set_tree_mode(0)),
+            ("小窗", "将章节面板变为浮动小窗", lambda: self._set_tree_mode(1)),
+            ("最小化", "隐藏章节面板", lambda: self._set_tree_mode(2)),
         ):
             b = QToolButton(mode_row)
             b.setText(text)
@@ -890,18 +899,18 @@ class MainWindow(QMainWindow):
         bl.addWidget(row)
         bl.addWidget(mode_row)
 
-        self.dock_tree = QDockWidget("章节大纲", self)
+        self.dock_tree = QDockWidget("章节", self)
         self.dock_tree.setObjectName("dockTree")
-        # 双视图:大纲树 / 场景卡片
+        # 双视图:章节树 / 场景卡片
         self.dock_tabs = QTabWidget(self)
-        self.dock_tabs.addTab(box, "大纲")
+        self.dock_tabs.addTab(box, "章节")
         self.card_list = QListWidget(self)
         self.card_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.card_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.card_list.setGridSize(QSize(210, 150))
         self.card_list.setSpacing(12)
         # 禁用内置拖拽(IconMode 默认 DragDrop 会自由拖动+蓝色拖放指示+卡顿);
-        # 排序交给 大纲树拖拽 / 右键上移下移 / 画布拖动
+        # 排序交给 章节树拖拽 / 右键上移下移 / 画布拖动
         self.card_list.setDragDropMode(QListWidget.DragDropMode.NoDragDrop)
         self.card_list.setDragEnabled(False)
         self.card_list.itemClicked.connect(self._on_card_clicked)
@@ -991,6 +1000,46 @@ class MainWindow(QMainWindow):
                            self.dock_materials)
         self.dock_materials.setMinimumWidth(200)
 
+    def _build_dock_outline(self):
+        self.dock_outline = QDockWidget("写作大纲", self)
+        self.dock_outline.setObjectName("dockOutline")
+        self.outline_panel = OutlinePanel(self)
+        self.dock_outline.setWidget(self.outline_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock_outline)
+        self.dock_outline.hide()
+
+    def toggle_outline(self):
+        if self.dock_outline.isVisible():
+            self.dock_outline.hide()
+        else:
+            self.dock_outline.setFloating(False)
+            self.dock_outline.show()
+            self.resizeDocks([self.dock_outline], [350], Qt.Orientation.Horizontal)
+
+    def toggle_outline_float(self):
+        floating = not self.dock_outline.isFloating()
+        self.dock_outline.setFloating(floating)
+        self.dock_outline.show()
+        if floating:
+            self.dock_outline.resize(380, 640)
+
+    def _build_dock_mcp(self):
+        self.dock_mcp = QDockWidget("MCP 面板", self)
+        self.dock_mcp.setObjectName("dockMcp")
+        self.mcp_panel = McpPanel(self.dock_mcp)
+        self.mcp_panel.chapter_requested.connect(self.open_chapter)
+        self.dock_mcp.setWidget(self.mcp_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock_mcp)
+        self.dock_mcp.hide()
+        self.dock_mcp.visibilityChanged.connect(self._on_mcp_visibility)
+        self.act_mcp = self.dock_mcp.toggleViewAction()
+        self.act_mcp.setText("MCP")
+        self.act_mcp.setToolTip("查看 MCP 工具与当前项目的 Agent 写入")
+
+    def _on_mcp_visibility(self, visible: bool):
+        if visible:
+            self._poll_project()
+
     def _build_actions(self):
         self.act_new = self._act("新建项目", "Ctrl+N", self.new_project)
         self.act_open = self._act("打开项目…", "Ctrl+O", self.open_project)
@@ -999,9 +1048,9 @@ class MainWindow(QMainWindow):
         self.act_quit = self._act("关闭项目", "Ctrl+W", self.close)
 
         self.act_undo = self._act("撤销", "Ctrl+Z",
-                                  lambda: self.editor.undo())
+                                  lambda: self._editor_history("undo"))
         self.act_redo = self._act("重做", "Ctrl+Y",
-                                  lambda: self.editor.redo())
+                                  lambda: self._editor_history("redo"))
         self.act_find = self._act("查找", "Ctrl+F", self.toggle_find)
         self.act_replace = self._act("替换", "Ctrl+H", self.toggle_find)
         self.act_search_all = self._act("跨章节搜索…", "Ctrl+Shift+F",
@@ -1039,7 +1088,8 @@ class MainWindow(QMainWindow):
         self.act_next_ch = self._act("下一章节", "Ctrl+Alt+Right",
                                      lambda: self.switch_chapter(1))
 
-        self.act_toggle_tree = self._act("章节大纲", "Ctrl+D",
+        self.act_outline = self._act("写作大纲", "Ctrl+Alt+O", self.toggle_outline)
+        self.act_toggle_tree = self._act("章节", "Ctrl+D",
                                          self.toggle_tree_dock)
         self.act_toggle_mat = self._act("素材库", "Ctrl+Shift+D",
                                         self.toggle_material_dock)
@@ -1147,11 +1197,17 @@ class MainWindow(QMainWindow):
         self.addAction(a)
         return a
 
+    def _editor_history(self, action):
+        focused = QApplication.focusWidget()
+        editor = focused if isinstance(focused, (QPlainTextEdit, QLineEdit)) else self.editor
+        getattr(editor, action)()
+
     def _build_menus(self):
         m_file = self.menuBar().addMenu("文件")
         m_file.addActions([self.act_new, self.act_open, self.act_save,
                            self.act_saveas])
         m_file.addSeparator()
+        m_file.addAction("从磁盘重新加载", self.reload_from_disk)
         m_file.addAction(self.act_export)
         m_file.addSeparator()
         m_file.addAction(self.act_quit)
@@ -1185,7 +1241,9 @@ class MainWindow(QMainWindow):
         m_story.addAction(self.act_canvas_flow)
 
         m_view = self.menuBar().addMenu("视图")
-        m_view.addActions([self.act_toggle_tree, self.act_toggle_mat])
+        m_view.addActions([self.act_toggle_tree, self.act_toggle_mat, self.act_outline])
+        m_view.addAction("写作大纲小窗 / 停靠", self.toggle_outline_float)
+        m_view.addAction(self.act_mcp)
         m_view.addSeparator()
         m_view.addActions([self.act_card_view, self.act_map_view])
         m_view.addSeparator()
@@ -1211,7 +1269,7 @@ class MainWindow(QMainWindow):
         # 其余(插入角色/素材、章节操作)由菜单、快捷键、侧边面板承担
         tb.addActions([self.act_new, self.act_open, self.act_save])
         tb.addSeparator()
-        tb.addActions([self.act_export, self.act_preview, self.act_check_story])
+        tb.addActions([self.act_export, self.act_preview, self.act_check_story, self.act_outline, self.act_mcp])
         tb.addSeparator()
         tb.addWidget(self._font_combo)
 
@@ -1469,7 +1527,7 @@ class MainWindow(QMainWindow):
                     self.editor.setFocus()
 
     # ------------------------------------------------------------------
-    # 右键二级菜单:大纲树 / 场景卡片 / 素材库
+    # 右键二级菜单:章节树 / 场景卡片 / 素材库
     # ------------------------------------------------------------------
     def _show_tree_menu(self, pos):
         item = self.tree.itemAt(pos)
@@ -1728,6 +1786,7 @@ class MainWindow(QMainWindow):
             if not c.parent:
                 self._add_tree_item(None, c)
         self._suppress_tree_signal = False
+        self.outline_panel.refresh()
         self._refresh_cards()
 
     def _add_tree_item(self, parent_item, chapter):
@@ -1762,6 +1821,7 @@ class MainWindow(QMainWindow):
         for i in range(self.tree.topLevelItemCount()):
             walk(self.tree.topLevelItem(i), "")
         self.project.chapters = order
+        self.outline_panel.refresh()
         self.dirty = True
         self._update_window()
         self._refresh_cards()
@@ -1777,6 +1837,7 @@ class MainWindow(QMainWindow):
             self.open_chapter(top.data(0, Qt.ItemDataRole.UserRole))
         else:
             self.current_id = None
+            self.outline_panel.set_current_chapter(None)
             with QSignalBlocker(self.editor):
                 self.editor.clear()
             self.editor.setReadOnly(True)
@@ -1793,6 +1854,7 @@ class MainWindow(QMainWindow):
             return
         self._save_current_to_model()
         self.current_id = cid
+        self.outline_panel.set_current_chapter(cid)
         self.editor.setReadOnly(False)
         with QSignalBlocker(self.editor):
             self.editor.setPlainText(ch.content)
@@ -1865,6 +1927,7 @@ class MainWindow(QMainWindow):
         item = self._tree_items.get(ch.id)
         if item:
             item.setText(0, ch.title)
+        self.outline_panel.refresh()
         self.dirty = True
         self._update_window()
         self._refresh_cards()
@@ -2219,6 +2282,8 @@ class MainWindow(QMainWindow):
             state = "● 有未保存修改" if self.dirty else "● 已保存"
         self.lbl_state.setText(state)
         self.lbl_path.setText(self.filepath or "")
+        if self.dock_mcp.isVisible() and self.filepath != self.mcp_panel.filepath:
+            self.mcp_panel.refresh(self.filepath, self.project)
         editing = self.current_id is not None
         for action in (self.act_choice, self.act_dialogue, self.act_bg, self.act_bgm, self.act_sfx):
             action.setEnabled(editing)
@@ -2227,6 +2292,59 @@ class MainWindow(QMainWindow):
         self.dirty = True
         self._update_window()
 
+    def _poll_project(self):
+        if not self.isVisible() or QApplication.activeModalWidget():
+            return
+        pending = self._sync_external_project()
+        if self.dock_mcp.isVisible():
+            self.mcp_panel.refresh(self.filepath, self.project, pending=pending)
+
+    def _sync_external_project(self) -> bool:
+        if not self.filepath or self.project.backup_recovery_path:
+            return False
+        try:
+            revision = file_revision(self.filepath)
+        except OSError:
+            return False
+        if revision is None or revision == self.project.disk_revision:
+            return False
+        if self.dirty:
+            self.lbl_state.setText("● 有外部更新 · 本地未保存")
+            return True
+        self.reload_from_disk(automatic=True)
+        return False
+
+    def reload_from_disk(self, checked=False, *, automatic=False):
+        if not self.filepath or (self.dirty and (automatic or not self._confirm_discard())):
+            return False
+        try:
+            updated = load(self.filepath, recover=not automatic)
+        except LoadError as error:
+            if not automatic:
+                QMessageBox.warning(self, "重新加载失败", str(error))
+            return False
+        selected = self.current_id
+        cursor_position = self.editor.textCursor().position()
+        self.current_id = None
+        self.project = updated
+        self.dirty = False
+        self.outline_panel.chapter_id = None
+        with QSignalBlocker(self.act_canvas_flow):
+            self.act_canvas_flow.setChecked(updated.use_canvas_flow)
+        self.rebuild_tree()
+        self._refresh_material_lists()
+        self._refresh_roles()
+        if selected and updated.chapter_by_id(selected):
+            self.open_chapter(selected)
+            cursor = self.editor.textCursor()
+            cursor.setPosition(min(cursor_position, self.editor.document().characterCount() - 1))
+            self.editor.setTextCursor(cursor)
+        else:
+            self._select_first_chapter()
+        self._update_window()
+        self.statusBar().showMessage("已加载磁盘中的项目更新。", 6000)
+        return True
+
     def _on_autosave(self):
         if self.dirty and self.filepath:
             self._save_to(self.filepath, automatic=True)
@@ -2234,7 +2352,17 @@ class MainWindow(QMainWindow):
     def _save_to(self, path: str, *, automatic: bool = False) -> bool:
         self._save_current_to_model()
         try:
-            save(self.project, path)
+            if self.filepath and path_key(path) == path_key(self.filepath):
+                save(self.project, path, expected_revision=self.project.disk_revision)
+            else:
+                save(self.project, path)
+        except SaveConflict as error:
+            self.lbl_state.setText("● 保存冲突 · 修改仍保留")
+            if automatic:
+                self.statusBar().showMessage(str(error), 8000)
+            else:
+                QMessageBox.warning(self, "保存冲突", str(error))
+            return False
         except (OSError, ValueError) as error:
             log.warning("保存项目失败 %s: %s", path, error)
             self.lbl_state.setText("● 保存失败")
@@ -2287,6 +2415,7 @@ class MainWindow(QMainWindow):
             self.act_canvas_flow.setChecked(self.project.use_canvas_flow)
         self.filepath = None
         self.current_id = None
+        self.outline_panel.chapter_id = None
         self.dirty = False
         self.rebuild_tree()
         self._select_first_chapter()
@@ -2313,6 +2442,7 @@ class MainWindow(QMainWindow):
             self.act_canvas_flow.setChecked(self.project.use_canvas_flow)
         self.filepath = path
         self.current_id = None
+        self.outline_panel.chapter_id = None
         self.dirty = False
         self.rebuild_tree()
         self._select_first_chapter()
@@ -2409,8 +2539,9 @@ class HelpDialog(QDialog):
 <div style="background:#232529;border:1px solid #31343a;border-radius:10px;padding:10px 14px;margin-bottom:10px;">
 <h3 style="color:#7aa2f7;font-size:14px;margin:0 0 6px;">🖼️ 视图</h3>
 <table style="border-collapse:collapse;width:100%;font-size:13px;">
-<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">Ctrl+D / Ctrl+Shift+D</td><td style="padding:3px 8px;">显示/隐藏 大纲面板 / 素材库面板</td></tr>
-<tr><td style="padding:3px 8px;color:#8b9199;">大纲面板</td><td style="padding:3px 8px;">大纲树 / 场景卡片 / 思维导图画布 三视图</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;width:230px;">Ctrl+D / Ctrl+Shift+D</td><td style="padding:3px 8px;">显示/隐藏 章节面板 / 素材库面板</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">章节面板</td><td style="padding:3px 8px;">章节树 / 场景卡片 / 思维导图画布 三视图</td></tr>
+<tr><td style="padding:3px 8px;color:#8b9199;">Ctrl+Alt+O</td><td style="padding:3px 8px;">写作大纲：并排编辑提示，可切换小窗并关联章节</td></tr>
 <tr><td style="padding:3px 8px;color:#8b9199;">视图菜单</td><td style="padding:3px 8px;">书写字体 / 文字大小 / 写作背景(整窗主题联动) / 空页提示</td></tr>
 <tr><td style="padding:3px 8px;color:#8b9199;">画布操作</td><td style="padding:3px 8px;">拖节点=移动;拖右侧橙色端口=连线;中键拖动=平移;滚轮=缩放;Delete=删选中连线</td></tr>
 </table>
