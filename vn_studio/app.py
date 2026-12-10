@@ -808,6 +808,8 @@ class MainWindow(QMainWindow):
         self._build_menus()
         self._build_toolbar()
         self._build_statusbar()
+        self._concise_state = None
+        self._build_concise_toolbar()
 
         # 自动保存:每 60 秒
         self._autosave = QTimer(self)
@@ -1000,6 +1002,22 @@ class MainWindow(QMainWindow):
                            self.dock_materials)
         self.dock_materials.setMinimumWidth(200)
 
+    def _build_concise_toolbar(self):
+        self.concise_toolbar = QToolBar("简洁写作控制", self)
+        self.concise_toolbar.setMovable(False)
+        self.concise_toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.concise_toolbar.addWidget(QLabel("简洁写作", self.concise_toolbar))
+        self.concise_toolbar.addSeparator()
+        self.concise_reference_button = QPushButton("隐藏参照", self.concise_toolbar)
+        self.concise_reference_button.clicked.connect(self._toggle_concise_reference)
+        self.concise_toolbar.addWidget(self.concise_reference_button)
+        self.concise_toolbar.addSeparator()
+        self.concise_exit_button = QPushButton("退出简洁模式  ·  Ctrl+Shift+F11", self.concise_toolbar)
+        self.concise_exit_button.clicked.connect(self.exit_concise_mode)
+        self.concise_toolbar.addWidget(self.concise_exit_button)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.concise_toolbar)
+        self.concise_toolbar.hide()
+
     def _build_dock_outline(self):
         self.dock_outline = QDockWidget("写作大纲", self)
         self.dock_outline.setObjectName("dockOutline")
@@ -1015,6 +1033,97 @@ class MainWindow(QMainWindow):
             self.dock_outline.setFloating(False)
             self.dock_outline.show()
             self.resizeDocks([self.dock_outline], [350], Qt.Orientation.Horizontal)
+
+    def _concise_reference_width(self):
+        # 保留约 32% 给写作参照，并避免窄窗口时挤占正文。
+        available = max(1, self.width())
+        return min(460, max(280, round(available * 0.32)))
+
+    def _apply_concise_split(self):
+        if self._concise_state is None or not self.dock_outline.isVisible():
+            return
+        self.resizeDocks(
+            [self.dock_outline], [self._concise_reference_width()],
+            Qt.Orientation.Horizontal)
+
+    def toggle_concise_mode(self):
+        if self._concise_state is not None:
+            self.exit_concise_mode()
+            return
+        self._concise_state = {
+            "tree": self.dock_tree.isVisible(),
+            "materials": self.dock_materials.isVisible(),
+            "mcp": self.dock_mcp.isVisible(),
+            "outline": self.dock_outline.isVisible(),
+            "outline_floating": self.dock_outline.isFloating(),
+            "outline_area": self.dockWidgetArea(self.dock_outline),
+            "outline_geometry": self.dock_outline.saveGeometry(),
+            "toolbar": self.main_toolbar.isVisible(),
+            "menu": self.menuBar().isVisible(),
+            "status": self.statusBar().isVisible(),
+        }
+        self.dock_tree.hide()
+        self.dock_materials.hide()
+        self.dock_mcp.hide()
+        # 先把参照窗并入主窗口，再等布局完成后设置比例，避免浮窗切换时布局撕裂。
+        self.dock_outline.setFloating(False)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock_outline)
+        self.dock_outline.show()
+        self.outline_panel.set_compact(True)
+        self.main_toolbar.hide()
+        self.menuBar().hide()
+        self.statusBar().hide()
+        self.concise_reference_button.setText("隐藏参照")
+        self.concise_toolbar.show()
+        QTimer.singleShot(0, self._apply_concise_split)
+        self.editor.setFocus()
+
+    def _toggle_concise_reference(self):
+        if self.dock_outline.isVisible():
+            self.dock_outline.hide()
+            self.concise_reference_button.setText("显示参照")
+        else:
+            self.dock_outline.show()
+            self.concise_reference_button.setText("隐藏参照")
+            QTimer.singleShot(0, self._apply_concise_split)
+            self.editor.setFocus()
+
+    def _toggle_concise_controls(self):
+        if self._concise_state is None:
+            return
+        self.concise_toolbar.setVisible(not self.concise_toolbar.isVisible())
+        self.editor.setFocus()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._concise_state is not None and self.dock_outline.isVisible():
+            QTimer.singleShot(0, self._apply_concise_split)
+
+    def exit_concise_mode(self, show_outline=False):
+        if self._concise_state is None:
+            if show_outline and not self.dock_outline.isVisible():
+                self.dock_outline.setFloating(False)
+                self.dock_outline.show()
+                QTimer.singleShot(0, lambda: self.resizeDocks(
+                    [self.dock_outline], [350], Qt.Orientation.Horizontal))
+            return
+        state, self._concise_state = self._concise_state, None
+        self.concise_toolbar.hide()
+        self.outline_panel.set_compact(False)
+        self.main_toolbar.setVisible(state["toolbar"])
+        self.menuBar().setVisible(state["menu"])
+        self.statusBar().setVisible(state["status"])
+        self.dock_tree.setVisible(state["tree"])
+        self.dock_materials.setVisible(state["materials"])
+        self.dock_mcp.setVisible(state["mcp"])
+        # 原为浮窗时恢复浮动和用户几何；原为停靠时恢复到进入前区域。
+        if state["outline_floating"]:
+            self.dock_outline.setFloating(True)
+            self.dock_outline.restoreGeometry(state["outline_geometry"])
+        else:
+            self.dock_outline.setFloating(False)
+            self.addDockWidget(state["outline_area"], self.dock_outline)
+        self.dock_outline.setVisible(state["outline"] or show_outline)
 
     def toggle_outline_float(self):
         floating = not self.dock_outline.isFloating()
@@ -1089,6 +1198,8 @@ class MainWindow(QMainWindow):
                                      lambda: self.switch_chapter(1))
 
         self.act_outline = self._act("写作大纲", "Ctrl+Alt+O", self.toggle_outline)
+        self.act_concise = self._act("简洁写作模式", "Ctrl+Shift+F11", self.toggle_concise_mode)
+        self.act_concise_controls = self._act("隐藏/显示简洁控制条", "Ctrl+Shift+F10", self._toggle_concise_controls)
         self.act_toggle_tree = self._act("章节", "Ctrl+D",
                                          self.toggle_tree_dock)
         self.act_toggle_mat = self._act("素材库", "Ctrl+Shift+D",
@@ -1243,6 +1354,7 @@ class MainWindow(QMainWindow):
         m_view = self.menuBar().addMenu("视图")
         m_view.addActions([self.act_toggle_tree, self.act_toggle_mat, self.act_outline])
         m_view.addAction("写作大纲小窗 / 停靠", self.toggle_outline_float)
+        m_view.addAction(self.act_concise)
         m_view.addAction(self.act_mcp)
         m_view.addSeparator()
         m_view.addActions([self.act_card_view, self.act_map_view])
@@ -1262,6 +1374,7 @@ class MainWindow(QMainWindow):
 
     def _build_toolbar(self):
         tb = QToolBar("主工具栏", self)
+        self.main_toolbar = tb
         tb.setMovable(False)
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.addToolBar(tb)
